@@ -1,0 +1,5019 @@
+	PAGE "VT-100 emulation for Zenith Z-19 terminal"
+;
+; (c) Copyright 1983 by Bryan Jensen, Doug Washabaugh, Chuck Palmer
+;			State College, Pa.  All rights reseverved.
+;
+	IFNDEF ROM,<ROM=1>	; Define ROM=1 for ROM version
+;
+;	JDB 1/27/85
+;		Add Cursor Key Mode
+;	BJJ 8/12/86		CSI008
+;		Severly modified insert/delete line for VT200 compatibility.
+;		Now Insert/Delete is ignored if outside scrolling window.
+;		Insert/Delete affects only scrolling window.
+;	Bjj 8/13/86		SCROLL
+;		Bug discovered 10/17/83.  Go to line 25 and say delete 7 lines.
+;		Problem when scroll distance exceeds window size.
+;		Fix involved limiting scroll distance to window size.
+;	Bjj 8/13/86
+;		Added a BADESC to end of CSITBL to catch bad escape sequences.
+;
+;	Bjj 11/24/86
+;		Fixed misspelling of ANSI
+;
+;	Bjj 9/1/87
+;		Fixed wrap to not wrap after 80 columns, but rather before
+;		displaying character in column 1.  Gets rid of double wrap
+;		with both terminal and computer have wrap on.  Flag MI.WRP.
+;
+;	Bjj 3/10/93
+;		Unrepaired bug.  DEC terminals reset the "column 81" flag
+;		when they receive a line feed, so you can place characters
+;		vertically in column 80 with <chr> <lf> <chr> <lf> ....
+;		even if terminal has wrap on.
+;
+;		TABLE OF CONTENTS FOR VT100
+;
+;
+;			   SECTION			      PAGE
+;    1. macro.................................................   2
+;    2. Definitions
+;         2.1   CRT Video Controller Ports....................   3
+;         2.2   8250 Hardware ports/bits......................   4
+;         2.3   Keyboard......................................   5
+;         2.4   Video RAM & ASCII characters..................   6
+;    3. RAM Storage
+;         3.1   Buffers.......................................   7
+;         3.2   Flags.........................................   9
+;         3.3   Variables.....................................  10
+;    4. Interrupt Vectors.....................................  12
+;    5. Initialization........................................  13
+;    6. VT100
+;         6.1   Display character processing..................  14
+;         6.2   Escape Processors.............................  15
+;         6.3   Control Sequence Processors...................  18
+;    7. VT52
+;         7.1   Display character processing..................  29
+;         7.2   Character dispatch tables.....................  30
+;    8. Monitor Mode..........................................  31
+;    9. SETUP Mode............................................  32
+;   10. DISCHR - Display character............................  41
+;   11. NXTPRT - return next character........................  43
+;   12. Action Routines
+;        12.1   Indexing......................................  44
+;        12.2   Cursor control................................  46
+;        12.3   Delete Characters.............................  51
+;        12.4   Erasure.......................................  52
+;        12.5   answerback to host............................  55
+;        12.6   mode setting..................................  56
+;        12.7   other functions...............................  57
+;   13. Initialize UART.......................................  58
+;   14. Initialize CRT Controller.............................  60
+;   15. Search and dispatch...................................  61
+;   16. Scrolling.............................................  62
+;   17. Copy lines in Video RAM...............................  66
+;   18. Blank lines in Video RAM..............................  68
+;   19. Convert Line/Column to address........................  69
+;   20. I/O Wait routines
+;        20.1   Wait for character to display.................  70
+;        20.2   Setup mode display character getter...........  71
+;        20.3   Hold Screen Wait..............................  72
+;   21. Keyboard Encoding
+;        21.1   Encoding routine..............................  73
+;        21.2   Encoding tables...............................  74
+;   22. NMI routine...........................................  75
+;   23. UART/Keyboard Interrupts..............................  76
+;   24. Buffering
+;        24.1   Put into display buffer.......................  77
+;        24.2   Take out of display buffer....................  78
+;        24.3   Put into transmit buffer......................  79
+;        24.4   Take out of transmit buffer...................  80
+;        24.5   Put into keyboard buffer......................  81
+;        24.6   Take out of keyboard buffer...................  82
+;        24.7   Put into auxiliary buffer.....................  83
+;        24.8   Take out of auxiliary buffer..................  84
+;	SUBTTL Definitions -- MACROS
+
+	SALL		; Suppress MACRO expansions
+
+IF1,<
+	IFN ROM,<PRINTX Assembling for ROM (don't forget the /KIM)>
+	IFE ROM,<PRINTX Assembling for RAM>
+>
+
+; Special note on Register Usage:
+;
+;	IX and IY are used only in main terminal loop (ANSILP).
+;	Other main loops may use them to, but don't.
+;	ANSILP assumes they are preserved while an escape sequence is
+;	being processed.
+
+; BITNUM macro
+; BITNUM (mask) has the value of the bit number set in mask.
+;	mask must have only 1 bit set.  For example:
+;
+;	BITNUM(1)=0, BITNUM(2)=1, ..., BITNUM(128)=7
+
+	DEFINE BITNUM (A) <<<A_-7>&1>*7 + <<A_-6>&1>*6 + <<A_-5>&1>*5 + <<A_-2>&4> + <<A_-3>&1>*3 + <<A_-1>&2> + <<A_-1>&1>>
+
+; Clear A
+
+	DEFINE CLRA <XOR A, A>
+
+; Compare A with 0
+
+	DEFINE TSTA <OR A, A>
+
+; LO and HI macros
+; LO(addr) addresses the low order byte of the word at addr.
+; HI(addr) addresses the high order byte of the word at addr.
+
+	DEFINE LO(A) <(A)>		; low byte of mem loc A
+	DEFINE HI(A) <(A+1)>		; high byte of mem loc A
+
+; SUBTTL macro
+;	Same as PAGE but looks more like DEC-10 macro
+;	String not be quoted (but may not have commas)
+
+	DEFINE SUBTTL (A) <PAGE "A">
+	SUBTTL Definitions -- CRT Video Controller Ports
+
+	VP.AR = 140Q		; VIDEO ADDRESS REGISTER OUTPUT PORT
+
+	VA.HD   = 1		; HORIZONTAL DISPLAYED REGISTER
+	VA.HSP  = 2		; HORIZONTAL SYNC POSITION REGISTER
+	VA.HSW  = 3		; HORIZONTAL SYNC WIDTH REGISTER
+	VA.VT   = 4		; VERTICAL TOTAL REGISTER
+	VA.VTA  = 5		; VERTAL TOTAL ADJUST REGISTER
+	VA.VD   = 6		; VERTICAL DISPLAYED REGISTER
+	VA.VSP  = 7		; VERTICAL SYNC POSITION REGISTER
+	VA.IM   = 8		; INTERLACE MODE REGISTER
+	VA.MSLA = 9		; MAXIMUM SCAN LINE ADDRESS REGISETER
+	VA.CS  = 10		; CURSOR START REGISTER
+	  VB.CBE  = 01000000B	; CURSOR BLINK ENABLE
+	  VB.CBPS = 00100000B	; CURSOR BLINK PERIOD SLOW
+	  VB.CND  = 00100000B	; CURSOR NOT DISPLAYED
+	VA.CE  = 11		; CURSOR END REGISTER
+	VA.SAM = 12		; START ADDRESS (MSB) REGISTER
+	VA.SAL = 13		; START ADDRESS (LSB) REGISTER
+	VA.CAM = 14		; CURSOR ADDRESS (MSB) REGISTER
+	VA.CAL = 15		; CURSOR ADDRESS (LSB) REGISTER
+	VA.LPM = 16		; LIGHT PEN ADDRESS (MSB) REGISTER
+	VA.LPL = 17		; LIGHT PEN ADDRESS (LSB) REGISTER
+
+	VP.RGO = 141Q		; VIDEO REGISTER OUTPUT PORT
+
+	VP.RGI = 143Q		; VIDEO REGISTER INPUT PORT
+	  VB.RBD = 00001000B	; REVERSE VIDEO DISABLE (WHEN ADDED TO CRTC PORT#)
+	  VB.NMI = 00000100B	; CAUSE NMI (MUST BE ADDED TO CRT PORT #)
+
+
+; Screen size
+
+	WIDTH = 80		; 80 characters wide
+	HEIGHT = 25		; 25 lines long
+	SUBTTL Definitions -- 8250 Hardware ports/bits
+
+	AP.RBR = 100Q		; RECEIVER BUFFER REGISTER PORT
+
+	AP.THR = 100Q		; TRANSMITTER HOLDING REGISTER PORT
+
+	AP.IER = 101Q		; INTERRUPT ENABLE REGISTER PORT
+	  AB.ERDA = 00000001B	; ENABLE RECEIVED DATA AVAILABLE INTERRUPT
+	  AB.ETRE = 00000010B	; ENABLE TRANSMITTER HOLDING REGISTER EMPTY
+	  AB.ERLS = 00000100B	; ENABLE RECEIVER LINE STATUS INTERRUPT
+	  AB.EMS  = 00001000B	; ENABLE MODEM STATUS INTERRUPT
+
+	AP.IIR = 102Q
+	  AB.RDAI = 00000100B	; RECEIVED DATA AVAILABLE INTERRUPT
+	  AB.TREI = 00000010B	; TRANSMITTER REGISTER EMPTY INTERRUPT
+	  AB.IIP  = 00000001B	; INTERRUPT PENDING (When this bit is 0)
+
+	AP.LCR = 103Q		; LINE CONTROL REGISTER PORT
+	  AB.5BW  = 00000000B	; FIVE BIT WORD
+	  AB.6BW  = 00000001B	; SIXBIT WORD
+	  AB.7BW  = 00000010B	; SEVEN BIT WORD
+	  AB.8BW  = 00000011B	; EIGHT BIT WORD
+	  AB.2SB  = 00000100B	; TWO STOP BITS
+	  AB.PEN  = 00001000B	; PARITY ENABLE
+	  AB.EPS  = 00010000B	; EVEN PARITY SELECT
+	  AB.SP   = 00100000B	; STICK PARITY
+	  AB.SBRK = 01000000B	; SET BREAK
+	  AB.DLAB = 10000000B	; DIVISOR LATCH ACCESS BIT
+
+	AP.MCR = 104Q		; MODEM CONTROL REGISTER PORT
+	  AB.DTR  = 00000001B	; DATA TERMINAL READY
+	  AB.RTS  = 00000010B	; REQUEST TO SEND
+	  AB.OT1  = 00000100B	; OUTPUT # 1
+	  AB.OT2  = 00001000B	; OUTPUT # 2
+	  AB.LOOP = 00010000B	; LOOP
+
+	AP.LSR = 105Q		; LINE STATUS PORT
+	  AB.DR   = 00000001b	; DATA READY
+	  AB.OR   = 00000010B	; OVERRUN ERROR
+	  AB.PE   = 00000100B	; PARITY ERROR
+	  AB.FE   = 00001000B	; FRAMING ERROR
+	  AB.BI   = 00010000B	; BREAK INTERRUPT
+	  AB.THRE = 00100000B	; TRANSMITTER HOLDING REGISTER EMPTY
+	  AB.TSRE = 01000000B	; TRANSMITTER SHIFT REGISTER EMPTY
+
+	AP.MSR = 106Q		; MODEM STATUS REGISTER PORT
+	  AB.DCTS = 00000001B	; DELTA CLEAR TO SEND
+	  AB.DDSR = 00000010B	; DELTA DATA SET READY
+	  AB.DRLS = 00001000B	; DELTA RECEIVE LINE SIGNAL DETECT
+	  AB.CTS  = 00010000B	; CLEAR TO SEND
+	  AB.DSR  = 00100000B	; DATA SET READY
+	  AB.RLSD = 10000000B	; RECEIVED LINE SIGNAL DETECT
+
+	AP.DLL = 100Q		; DIVISOR LATCH LSB
+	AP.DLM = 101Q		; DIVISOR LATCH MSB
+	SUBTTL Definitions -- Keyboard
+
+	KP.1	= 200Q		; KEYBOARD PORT #1
+	  KB.CHAR = 01111111B	; KEY VALUE
+	  KB.CTL  = 10000000B	; CONTROL KEY
+
+	KP.2	= 240Q		; KEYBOARD PORT #2
+          KB.SHFT = 00000001B	; SHIFT KEY
+	  KB.CPLK = 00000010B	; CAPS LOCK KEY
+	  KB.BRK  = 00000100B	; BREAK KEY
+	  KB.ONLN = 00001000B	; ON-LINE KEY
+	  KB.RPT  = 01000000B	; REPEAT KEY
+	  KB.STB  = 10000000B	; KEYBOARD STROBE
+
+	MP.TICK = 300Q		; TICK PORT
+
+	MP.BELL = 340Q		; BELL PORT
+
+	MP.PU1 =  00000000Q	; POWER UP CONFIGURATION PORT #1 (DIP switch)
+	  P1.BR   = 00001111B	; BAUD RATE SELECTION SWITCHES
+	  P1.PTY  = 01110000B	; PARITY MODE SWITCHES
+	  P1.78   = 10000000B	; 7/8 Data bits
+
+	MP.PU2 = 040Q		; POWER UP CONFIGURATION PORT #2 (DIP switch)
+	  P2.ECO  = 00000001B	; Local echo used to talk to the IBM
+	  P2.XON  = 00000010B	; Xon / Xoff
+	  P2.TIC  = 00000100B	; Key click
+	  P2.KPS  = 00001000B	; Keypad shifted
+	  P2.WRP  = 00010000B	; Auto wrap
+	  P2.NLIN = 00100000B	; New line
+	  P2.BEL  = 01000000B	; Bell
+	  P2.ANS  = 10000000B	; ANSI
+	SUBTTL Definitions -- Video RAM & ASCII characters
+; Video RAM
+; The most significant 2 bits must be 1's to select Video RAM, the least
+; 11 bits index into Video RAM.  We use a base address in the middle of this
+; space so wraparound can be generally ignored. (It doesn't matter if we get
+; a screenfull or 2 away from the base).
+
+	VRAM = $E000		; Normal Starting address of video RAM
+	VRAMM = $7FF		; Mask for the 11 bits offset into VRAM
+
+;; ASCII CHARACTER EQUIVALENCES
+
+	NULL =  0Q		; NULL
+	ENQ  =  5Q		; ^E
+	BELL =  7Q		; BELL
+	BS   = 10Q		; BACKSPACE
+	HT   = 11Q		; HORIZONTAL TAB
+	LF   = 12Q		; LINE FEED
+	VT   = 13Q		; Vertical tab
+	FF   = 14Q		; Form feed
+	CR   = 15Q		; CARRIAGE RETURN
+	SO   = 16Q
+	SI   = 17Q
+	XON  = 21Q		; DC1, XON, ^Q
+	XOFF = 23Q		; DC3, XOFF, ^S
+	CTLX = 30Q		; CANCEL, ^X
+	CTLZ = 32Q		; CANCEL ALSO, ^Z
+	ESC  = 33Q		; ESCAPE
+	RUBOUT = 177Q		; RUBOUT/DELETE
+	SUBTTL RAM Storage -- Buffers
+
+repeat 0,<<<<
+
+
+			CHARACTER FLOW
+			THROUGH BUFFERS
+
+
+
+UART        (if on-line)	     (If not setup mode)   TERMINAL
+Receive  - - - - - - - - >  DISBUF  - - - - - - - - - - >  DISPLAY
+Register						   PROGRAM
+
+							      ^
+							      |
+							      |
+
+						  - - - >   AUXBUF
+						  |
+				  ( If off-line ) |           ^
+				  (or local echo) |           |
+						  |           |
+						  |           |
+UART                             (If on-line)     |           |
+Transmit  < - - - -  XMTBUF  < - - - - - - - - - -+           |
+Register				 (KEYENC) |           |
+						  |           |
+			      (If not setup mode) |           |
+						  |	      |
+							      |
+						KEYBUF        |
+							      |
+				  (If setup mode) |
+						  - - - >   SETUP
+							   PROGRAM
+
+
+The buffers are DISBUF, XMTBUF, KEYBUF, AUXBUF
+
+The TERMINAL DISPLAY PROGRAM and SETUP PROGRAM are co-routines.
+Both are main programs.  When when doesn't want to run anymore,
+it allows other to run.
+
+KEYENC is the subroutine which encodes keys in KEYBUF and puts
+the characters into XMTBUF and/or AUXBUF (both if local echo).
+KEYENC does not run during SETUP mode.
+>>
+	LOC $4000		; Start of RAM
+
+; The three buffer lengths MUST be powers of 2.
+; The lengths must be in decending order so buffers will begin at the
+; required addresses (this is because wraparound is achieved by masking
+; a carry bit)
+
+	DISLEN=64		; Length of display buffer
+	XMTLEN=16		; Length of 'transmit to host' buffer
+	KEYLEN=8		; Length of keyboard buffer (number of bytes)
+				; Number of keystrokes is half this number
+	AUXLEN=4		; Length of auxiliary buffer
+
+; Check to make sure all lengths are powers of 2
+
+	IFN <~<DISLEN&<-DISLEN>>>&DISLEN,<PRINTX DISLEN is not a power of 2>
+	IFN <~<XMTLEN&<-XMTLEN>>>&XMTLEN,<PRINTX XMTLEN is not a power of 2>
+	IFN <~<KEYLEN&<-KEYLEN>>>&KEYLEN,<PRINTX KEYLEN is not a power of 2>
+	IFN <~<AUXLEN&<-AUXLEN>>>&AUXLEN,<PRINTX AUXLEN is not a power of 2>
+
+DISBUF:	BLOCK DISLEN		; Display buffer (chars to screen)
+	IFN DISBUF&<DISLEN*2-1>,<PRINTX DISBUF doesn't begin at acceptable address>
+
+XMTBUF:	BLOCK XMTLEN		;'Transmit to host' buffer
+	IFN XMTBUF&<XMTLEN*2-1>,<PRINTX XMTBUF doesn't begin at acceptable address>
+
+KEYBUF:	BLOCK KEYLEN		; Raw keyboard values/flags buffer
+	IFN KEYBUF&<KEYLEN*2-1>,<PRINTX KEYBUF doesn't begin at acceptable address>
+
+AUXBUF:	BLOCK AUXLEN		; Keyboard character buffer
+	IFN AUXBUF&<AUXLEN*2-1>,<PRINTX AUXBUF doesn't begin at acceptable address>
+
+; Pointers into buffers are 16 bit addresses.
+; Fill pointers address next character to be removed from buffer.
+; Empty pointers address next byte to receive a character.
+;
+; When FILL = EMPTY, buffer is empty
+
+DFILL:	BLOCK 2			; Fill pointer into DISBUF
+DEMPTY:	BLOCK 2			; Empty pointer into DISBUF
+XFILL:	BLOCK 2			; Fill pointer into XMTBUF
+XEMPTY:	BLOCK 2			; Empty pointer into XMTBUF
+KFILL:	BLOCK 2			; Fill pointer into KEYBUF
+KEMPTY:	BLOCK 2			; Empty pointer into KEYBUF
+AFILL:	BLOCK 2			; Fill pointer into AUXBUF
+AEMPTY:	BLOCK 2			; Empty pointer into AUXBUF
+	SUBTTL RAM Storage -- Flags
+
+; Display flags
+
+MODED:	BLOCK 1			; 1 byte worth of flags
+
+	MD.REV  = %00000001	; Reverse video character attribute
+	MD.RV1  = %00000010	; Reverse video whole screen
+	MD.G1   = %00000100	; 0 = G0 char set, 1 = G1 char set
+
+	MD.NOC	= %00001000	; 1 to disable cursor
+
+	MD.WRP  = %00100000	; Wrap around at end of line
+	MD.INS  = %01000000	; Insert character mode
+
+; Internal and miscellaneous Flags
+
+MODEI:	BLOCK 1
+
+	MI.NLIN = %00000001	; Line feed = new line (cr-lf)
+	MI.ORG  = %00000010	; Origin at scrolling margin
+	MI.VEM  = %00000100	; Vertical Editing Mode
+				;  If clear, insert/delete line operates below
+				;  cursor, if set, above cursor line.
+	MI.XOFF	= %00001000	; XOFF SENT
+
+	MI.NMI  = %00010000	; Set by NMI.  Used to sync scrolling
+	MI.WRP	= %00100000	; Used for wrap.  Set when character written
+				; to last column, dislay of another character
+				; will go to next line before display of char.
+				; Essentially, says cursor 1 column behind.
+
+MODEJ:	BLOCK 1
+
+	MJ.ECO  = %00000001	; Set for Local echo
+	MJ.XON  = %00000010	; Enable ^S/^Q handshaking
+	MJ.BEL  = %00000100	; Enable bell (else, bequiet)
+
+	MJ.NSC	= %00001000	; No scroll
+	MJ.PAG  = %00010000	; Page hold mode
+	MJ.ERA	= %00100000	; Erase key was typed, erase is pending
+	MJ.STUP	= %01000000	; Set-Up mode
+	MJ.KEY  = %10000000	; Key has been put in KEYBUF
+
+; Keyboard flags
+
+MODEK:	BLOCK 1			; 1 byte worth of flags
+
+	MK.TIC  = %00000001	; Keyboard keyclick (set bit to click)
+	MK.KPS  = %00000010	; Keypad shifted mode
+	MK.KPA  = %00000100	; Keypad alternate mode
+	MK.KID	= %00001000	; Keypad input disabled
+	MK.ANS	= %00010000	; Keyboard ANSI mode
+	MK.CKM	= %00100000	; Cursor Key Mode
+
+
+; Serial port configuration
+
+MODES:	BLOCK 1			; 1 byte worth of flags
+				; Bit definitions same as power up port 1
+	SUBTTL RAM Storage -- Variables
+
+; Display variables
+
+LINE:	BLOCK 1			; Cursor line number
+				; Range 0 - HEIGHT-1
+COLUMN:	BLOCK 1			; Cursor column number
+				; Range 0 - WIDTH-1
+HOME:	BLOCK 2			; Display screen base address
+				; Address always between VRAM and VRAMM so that
+				; wraparound need never be a concern (except
+				; when calculating HOME).
+
+SCRMIN:	BLOCK 1			; Top line of scrolling window
+SCRMAX:	BLOCK 1			; Bottom line of scrolling window
+				; Range 0 - HEIGHT-1
+				; SCRMAX .GE. SCRMIN
+
+TABSTP:	BLOCK <WIDTH+7>/8	; Tab stops.  Set bit for each stop.
+				; Byte 0, bit 0 is column 1.
+
+G0CHAR:	BLOCK 1			; G0 character set.
+G1CHAR:	BLOCK 1			; G1 character set.
+				; 'B' is normal (ASCII B)
+				; '0' is graphics (ASCII 0)
+
+CHOLD:	BLOCK 1			; Holding tank for UART transmitter
+				; Put ^S, ^Q in here when xmitter busy
+
+; Saved parameters for save cursor
+
+SAVLIN:	BLOCK 1			; Save LINE
+SAVCOL:	BLOCK 1			; Save COLUMN
+SAVG0:	BLOCK 1			; Save G0CHAR
+SAVG1:	BLOCK 1			; Save G1CHAR
+SAVMD:	BLOCK 1			; Save graphics rendition (copy of MODED)
+PARCNT:	BLOCK 1			; Count of parameter characters read after CSI
+NUMCNT:	BLOCK 1			; Number of parameter values
+
+	MAXPAR=16		; Maximum number of parameter characters to CSI
+PARAM:	BLOCK MAXPAR		; Parameter characters on a CSI
+				; Converted to parameter values by PARDEC
+
+; Register Save for NMI
+
+NMIBC:	BLOCK 2
+NMIHL:	BLOCK 2
+
+SAVKEY:				; Temp variable used in Keyboard encoder
+				; High byte is key code, low byte is key flags
+				; Share with next 2 bytes
+DELCNT:				; Temp variable used in character deleter
+				; Share with next 1 byte
+
+; Local variables used in the scrolling routine
+
+NSCR80:	BLOCK 2			; How far to scroll (bytes)
+				; NSCR80 may be shared only because it isn't
+				;   used yet when SWAIT called.
+NSCRLL:	BLOCK 1			; How far to scroll (lines)
+FIRST:	BLOCK 1			; First line number of scrolling region
+LAST:	BLOCK 1			; Last line number of scrolling region
+
+; Stacks
+
+	SSTKLN=34		; Length of setup mode stack
+	MSTKLN=38		; Length of main stack
+SSTACK:	BLOCK SSTKLN		; Setup mode stack
+MSTACK:	BLOCK MSTKLN		; Terminal stack
+SETSP:	BLOCK 2			; Store pointer into SSTACK during terminal
+MAINSP:	BLOCK 2			; Store pointer into MSTACK during setup
+
+; Setup variables
+
+SETCNT:	BLOCK 1			; Index into SETVAL or other such uses
+	SETVLL=15		; Number of menu items
+SETVAL:	BLOCK SETVLL		; Current values for parameters
+
+	IFG .-$4100,<PRINTX Exceeded 256 bytes of scratch RAM
+	DEFINE X (A) <PRINTX Address is A>
+	X (\<.>)>
+	DEFINE X (A) <PRINTX A bytes of RAM remaining>
+	X (\<$4100-.>)
+	SUBTTL Interrupt Vectors
+
+IFN ROM,<			; ROM vectors
+	LOC $0038		; ROM interrupt vectors
+	JP AKI			; ACE, Keyboard interrupt
+	LOC $0066		; Nonmaskable
+	JP NMI
+	LOC $0000		; Start program at 0
+> ; End IFN ROM
+
+IFE ROM,<			; RAM vectors
+	LOC $1FFA+$800		; RAM interrupt vectors for use with OS
+	JP AKI			; Maskable
+	JP NMI			; Non-maskable
+	LOC $0800		; Beginning of program
+>
+	SUBTTL Initialization
+
+START:	IM 1			; We use easy interrupt mode
+
+	LD SP, SSTACK+SSTKLN	; Initialize setup mode task
+	LD HL, SETUP		; Where to go when first entering SETUP
+	PUSH HL
+	LD (SETSP), SP
+
+	LD SP, MSTACK+MSTKLN	; Terminal stack
+
+; Initialize Buffers
+
+	LD HL, DISBUF		; initialize pointers to beginning of buffer
+	LD (DEMPTY), HL		; do display buffer first
+	LD (DFILL), HL
+	LD HL, XMTBUF		; transmit buffer
+	LD (XEMPTY), HL
+	LD (XFILL), HL
+	LD HL, KEYBUF		; keyboard buffer
+	LD (KEMPTY), HL
+	LD (KFILL), HL
+	LD HL, AUXBUF		; auxiliary buffer
+	LD (AEMPTY), HL
+	LD (AFILL), HL
+
+; Go around interrupt vector
+
+IFN ROM,<
+	JP SKPV1		; Skip over vector
+	IFG .-$38 <PRINTX ? Ran into maskable interrupt vector>
+	LOC $38+3		; Resume after vector
+SKPV1:
+>
+; Initialize Flags
+
+	CLRA			; SETVAL entry for terminal mode must be either
+	LD (SETVAL+SV.ANS), A	;   VT52 or ANSI or SETUP won't set right
+
+	IN A, (MP.PU2)		; Read in power up configuration no 2.
+	LD B, 0
+	LD HL, MODEI		; Initial internal flags
+	LD (HL), B
+	BIT BITNUM(P2.NLIN), A
+	JP Z,INIT0
+	SET BITNUM(MI.NLIN), (HL)
+INIT0:	LD HL, MODEJ
+	LD (HL), B
+	BIT BITNUM(P2.ECO), A
+	JP Z, INIT1
+	SET BITNUM(MJ.ECO), (HL)
+INIT1:	BIT BITNUM(P2.XON), A
+	JP Z, INIT2
+	SET BITNUM(MJ.XON), (HL)
+
+; Go around interrupt vector
+
+IFN ROM,<
+	JP SKPV2		; Skip over vector
+	IFG .-$66 <PRINTX ? Ran into non-maskable interrupt vector>
+	LOC $66+3		; Resume after vector
+SKPV2:
+>
+INIT2:	BIT BITNUM(P2.BEL), A
+	JP Z, INIT3
+	SET BITNUM(MJ.BEL), (HL)
+INIT3:	LD HL, MODEK		; Initial keyboard flags
+	LD (HL), B
+	BIT BITNUM(P2.TIC), A
+	JP Z, INIT4
+	SET BITNUM(MK.TIC), (HL)
+INIT4:	BIT BITNUM(P2.KPS), A
+	JP Z, INIT5
+	SET BITNUM(MK.KPS), (HL)
+INIT5:	BIT BITNUM(P2.ANS), A
+	JP Z, INIT6
+	SET BITNUM(MK.ANS), (HL)
+INIT6:	LD HL ,MODED		; Initial display flags
+	LD (HL), B
+	BIT BITNUM(P2.WRP), A
+	JP Z, INIT7
+	SET BITNUM(MD.WRP), (HL)
+INIT7:	LD HL, CHOLD		; Holding tank for ^S/^Q
+	LD (HL), B
+	IN A, (MP.PU1)		; Read in power up configuration no 1.
+	BIT BITNUM(%0100000), A
+	JP Z, INIT8		; No value over 4 is allowed.  If over
+	AND A, %11001111	; force 4.
+INIT8:	LD (MODES), A
+
+; Initialize tab stops
+
+	CALL INISTP		; Clear all tab stops
+	LD A, 8			; Start at column nine
+ITAB8:	PUSH AF
+	CALL SETSTP		; Set tab stop at column in A
+	POP AF
+	ADD 8			; Tab stops every 8 columns
+	CP WIDTH		; Continue to column 80
+	JP C, ITAB8
+
+; Initialize Screen
+
+	CLRA
+	LD (COLUMN), A		; Cursor Home
+	LD (LINE), A
+	LD HL, VRAM		; Home address of screen (top of RAM)
+	LD (HOME), HL
+	CLRA			; Set scrolling window to 25 lines
+	LD (SCRMIN), A
+	LD A, HEIGHT-1
+	LD (SCRMAX), A
+
+	LD (HL), ' '
+	LD BC, VRAMM+1		; Size of RAM
+	LD DE, VRAM+1
+	LDIR
+
+; Initialize Hardware
+
+	CALL ICRT		; Initialize CRT controller
+	CALL IUART		; Initialize UART
+	EI
+
+	LD A, (MODEK)		; Jump to proper terminal mode
+	BIT BITNUM(MK.ANS), A
+	JP Z, VT52MD
+	SUBTTL VT100 -- Display character processing
+
+; Initialize for VT100 program
+
+ANSMOD:	LD HL, MODEK		; Keyboard flags
+	SET BITNUM(MK.ANS), (HL); Set ANSI keyboard mode
+
+	LD A, 'B'		; Initialize character set selection
+	LD (G0CHAR), A		;   So G0 & G1 are both alphanumeric
+	LD (G1CHAR), A
+	CALL SETG0		; Select G0 character set
+
+;  Main terminal background loop (ANSI mode)
+
+ANSILP:	CALL NXTPRT		; Process next character
+	CP @33			; If character is an escape,
+	JP Z, ANSESC		;    jump to escape processor
+
+	CALL DISCHR		; Otherwise, display character
+	JP ANSILP		; Loop forever
+
+; Escape processor
+; ESCAPE sequence consists of <esc> I ... I F
+; I ... I is optional list of intrmediate characters ($20-$27)
+; F is the final character of the escape sequence ($30-$7E)
+
+ANSESC:	CALL NXTPRT		; Process next character
+	LD HL, ANSTBL		; HL:== Table address
+	LD BC, ANSLEN		; BC:== Table length
+	JP SCHAR		; Jump to routine specified by character
+
+	DEFINE X(CHAR, ADDR)
+<	BYTE CHAR
+	WORD ADDR>
+
+ANSTBL:	X '#', ESC001		; Intermediate character
+	X '(', ESC002		; SCS - Select Character Set (G0)
+	X ')', ESC003		; SCS - Select Character Set (G1)
+	X '[', ANSCSI		; CSI - Control Sequence Indicator
+	X 'c', ESC005		; RIS - Reset to initial state
+	X 'D', ESC006		; IND - Index
+	X 'E', ESC007		; NEL - Next Line
+	X 'H', ESC008		; HTS - Horizontal Tabulation Set
+	X 'M', ESC009		; RI  - Reverse Index
+	X '7', ESC010		; DECSC - Save Cursor
+	X '8', ESC011		; DECRC - Restore Cursor
+	X '=', ESC012		; DECKPAM - Keypad Application Mode
+	X 62,  ESC013		; DECKPNM - Keypad Numeric Mode
+	X 'Z', ESC014		; DECID - Identify Terminal
+	X 0,   BADESC		;      everything else unknown
+	ANSLEN= <.-ANSTBL>/3
+	SUBTTL VT100 -- Escape Processors
+
+; ESC #	(Start of CSI sequence with intermediate character)
+
+ESC001:	CALL NXTPRT
+	CP '8'			; If next character is not an 8
+	JP NZ, BADESC		;   goto bad escape sequence
+
+; ESC # 8 (Fill screen with E)
+
+	LD DE, VRAM+1		; Fill video ram with 'E'
+	LD HL, VRAM
+	LD (HL), 'E'		; Set first byte
+	LD BC, VRAMM+1		; BC:== 2048 = count of bytes to fill
+	LDIR			; Do it
+	JP ANSILP
+
+; ESC ( _ {Set G0 character set to _ (_ is A or 0)}
+
+ESC002:	CALL GETSCS		; If bad character set code
+	JP NZ, BADESC		;   goto BADESC
+	LD (G0CHAR), A		; G0CHAR = next character in sequence
+	JP ANSILP
+
+; ESC ) _ {Set G1 character set to _ (_ is A or 0)}
+
+ESC003:	CALL GETSCS		; If bad character set code
+	JP NZ, BADESC		;   goto BADESC
+	LD (G1CHAR), A		; G1CHAR = next character
+	JP ANSILP
+
+; Subroutine to read graphics character set selector (A or 0)
+
+GETSCS:	CALL NXTPRT		; Get next character
+	CP 'B'			; Check to see that he typed either a B or 0
+	RET Z			; If not 0 or B, return with ZERO flag
+	CP '0'			; If not 0 or B, return NOT ZERO
+	RET
+
+; ESC c (reset)
+
+ESC005:	DI			; Disable interrupts
+	JP START		;   goto power up reset
+
+; ESC D (foward index)
+
+ESC006:	CALL DOVT		; Do forward index 1 line
+	JP ANSILP
+
+; ESC E (new line)
+
+ESC007:	CALL DONEL		; Do Carriage Return & Line Feed
+	JP ANSILP
+; ESC H (set tab stop)
+
+ESC008:	LD A, (COLUMN)		; Set tab stop at current column
+	CALL SETSTP
+	JP ANSILP
+
+; ESC M (reverse index)
+
+ESC009:	CALL SREVLF		; Do Reverse Index 1 line
+	JP ANSILP
+
+; ESC 7 (Save cursor address & other stuff)
+
+ESC010:	LD A, (COLUMN)		; Save column
+	LD (SAVCOL), A
+	LD A, (LINE)		; Save line
+	LD (SAVLIN), A
+	LD A, (G0CHAR)		; Save character sets G0 & G1
+	LD (SAVG0), A
+	LD A, (G1CHAR)
+	LD (SAVG1)
+	LD A, (MODED)		; Save graphics rendition (reverse video)
+	LD (SAVMD), A
+	JP ANSILP
+
+; ESC 8 (restore cursor address)
+
+ESC011:	LD A, (SAVCOL)		; Restore column
+	LD (COLUMN), A
+	LD A, (SAVLIN)		; Restore line
+	LD (LINE), A
+
+	LD HL, MODEI		; Clear wrap flag after current column changed
+	RES BITNUM(MI.WRP), (HL)
+
+	LD A, (SAVG0)		; Restore character sets G0 & G1
+	LD (G0CHAR), A
+	LD A, (SAVG1)
+	LD (G1CHAR), A
+
+	LD A, (SAVMD)		; Restore graphics rendition (reverse video)
+	LD HL, MODED		; Change bit in MODED
+	BIT BITNUM(MD.REV), A	; Was it normal or reverse video?
+	JP NZ, ESC11A
+	RES BITNUM(MD.REV), (HL); Normal, clear bit
+	JP ANSILP
+ESC11A:	SET BITNUM(MD.REV), (HL); Reverse, set bit
+	JP ANSILP
+; ESC = (Set alternate keypad)
+
+ESC012:	CALL SETALT		; Set alternate keypad bit
+	JP ANSILP
+
+; ESC right angle bracket (Set numeric keypad)
+
+ESC013:	CALL SETNUM		; Clear alternate keypad bit
+	JP ANSILP
+
+
+; BADESC- found a bad character in escape sequence
+; flush escape sequence
+
+BADESC:	CP CTLZ			; If control-Z or -X, cancel escape sequence
+	JP Z, ABORT
+	CP CTLX
+	JP Z, ABORT
+	CP ESC			; If escape, goto ANSESC
+	JP Z, ANSESC		;   to start new escape sequence
+	CP $30 			; If character is $30 - $7E goto ANSILP
+	JP C, BADES1
+	CP $7F
+	JP C, ANSILP
+BADES1:	CALL NXTPRT		; Not done with escape sequence yet
+	JP BADESC		; Keep reading till we find end
+	SUBTTL VT100 -- Control Sequence Processors
+
+; Control sequence processor
+;
+; A control sequence is begun with the control sequence introducer (CSI)
+; The CSI is <esc> [
+;
+; The form of a control sequence is:
+;		<esc> [ P ... P I ... I F
+;
+;	P ... P Parameter string (all characters are in $30-$3F range).
+;		Parameters are normally a list of decimal numbers separted by ;
+;		Parameter string length may be 0.
+;	I ... I	Intermediate characters in the range $20-$2F.
+;		Intermediate characters allow additional control sequences
+;		over what would be possible with just one final character.
+;	F	Final character in the range $40-$7E.
+;
+
+ANSCSI:	LD IX, PARAM		; IX := Pointer to parameter character array
+	LD HL, PARCNT		; PARCNT := 0 (Count of parameter characters)
+	LD (HL), 0
+
+; Loop to read parameter characters
+
+CSI1.0:	CALL NXTPRT		; Get next character
+	CP $20			; If ^X or ^Z, end control sequence
+	JP C, BADCSI
+	CP $30			; Check for intermediate character ($20-$2F)
+	JP C, CSI1.1		; If so, leave loop
+	CP $40			; See if final character ($40-$7E)
+	JP NC, CSI1.1		; If so, leave loop
+
+	LD B, A			; B := parameter character ($30-$3F)
+
+	LD HL, PARCNT		; Check for parameter buffer full
+	LD A, (HL)
+	CP A, MAXPAR-1
+	JP Z, CSI1.0		; If so, don't save character
+	INC (HL)		; Count another parameter character
+
+	LD (IX+0), B		; Store parameter in array
+	INC IX
+	JP CSI1.0
+
+; Exit from Parameter Read Loop
+
+CSI1.1:	LD IX, PARAM		; IX :== Pointer to parameter characters.
+				;        Going into CSI routines below.
+	LD HL, CSITBL		; HL :== Table address
+	LD BC, CSILEN		; BC :== Table length
+	JP SCHAR		; Jump to routine specified by character
+	DEFINE X(CHAR, ADDR)
+<	BYTE CHAR
+	WORD ADDR>
+
+CSITBL:	X 'A', CSI001
+	X 'B', CSI002
+	X 'C', CSI003
+	X 'D', CSI004
+	X 'H', CSI005
+	X 'J', CSI006
+	X 'K', CSI007
+	X 'L', CSI008
+	X 'M', CSI009
+	X 'P', CSI010
+	X 'c', CSI011
+	X 'f', CSI012
+	X 'g', CSI013
+	X 'h', CSI014
+	X 'l', CSI015
+	X 'm', CSI016
+	X 'n', CSI017
+	X 'r', CSI018
+	X 's', CSI019
+	X 0,   BADESC
+
+	CSILEN= <.-CSITBL>/3
+; <esc> [ p A   (Cursor up p lines)
+
+CSI001:	CALL GETONE		; Get parameter
+	JP NZ, ANSILP		; Abort if bad parameter list
+	CALL DOCUU		; Move cursor
+	JP ANSILP
+
+; <esc> [ p B	(Cursor down p lines)
+
+CSI002:	CALL GETONE		; Get parameter
+	JP NZ, ANSILP		; Abort if bad parameter list
+	CALL DOCUD		; Move cursor down
+	JP ANSILP
+
+; <esc> [ p C	(Cursor right p characters)
+
+CSI003:	CALL GETONE		; Get parameter
+	JP NZ, ANSILP		; Abort if bad parameter list
+	CALL DOCUF		; Move cursor forward p characters
+	JP ANSILP
+
+; <esc> [ p D	(Cursor backwards p characters)
+
+CSI004:	CALL GETONE		; Get parameter
+	JP NZ, ANSILP		; Abort if bad parameter list
+	CALL DOCUB		; Move cursor backwards p characters
+	JP ANSILP
+
+; <esc> [ pn; pn f	(Set Horizontal and Vertical Position)
+
+CSI012:				; Same as CSI005:
+
+; <esc> [ pn; pn H	(Set Cursor position)
+
+CSI005:	CALL PARDEC		; Get parameters
+	JP NZ, ANSILP
+	LD A, (PARAM)		; Get line, defaulting to top
+	TSTA			; If non-zero, decrement line number
+	JP Z, CSIT1
+	DEC A			; Because our Line numbers begin at 0
+CSIT1:	LD B, A			; B := Line (0 is top line)
+
+	LD A, (PARAM+1)		; Get column, defaulting to left
+	TSTA
+	JP Z, CSIT2
+	DEC A			; Column numbers begin at 0
+CSIT2:	LD C, A			; C := Column (0 is left column)
+
+	CALL DOCUP		; Set the Position
+
+	JP ANSILP
+; <esc> [ p J	(Erase some or all of the characters in the display)
+
+CSI006:	CALL PARDEC		; Get parameter
+	JP NZ, ANSILP		; Abort if bad parameter list
+	LD A, (PARAM)
+	CP A, 3			; If parameter not 0, 1, 2 ignore
+	JP NC, ANSILP		; Must be a mistake
+	CALL SCRCLR		; Do the erase
+	JP ANSILP
+
+; <esc> [ p K	(Erase some or all of the characters on the active line)
+
+CSI007:	CALL PARDEC		; Get parameter
+	JP NZ, ANSILP		; Abort if bad parameter list
+	LD A, (PARAM)
+	CP A, 3			; If parameter is not 0, 1, 2 ignore
+	JP NC, ANSILP		; Must be a mistake
+	CALL LINCLR		; Do the erase
+	JP ANSILP
+
+; <esc> [ Pn L		(Insert Lines)
+
+CSI008:	CALL GETONE		; Get line count parameter
+	JP NZ, ANSILP
+	JR CSI08B		; Join common code
+
+; <esc> [ Pn M		(Delete Lines)
+
+CSI009:	CALL GETONE		; Get line count parameter
+	JP NZ, ANSILP
+	NEG; A			; Delete line is opposite direction for insert
+CSI08B:	LD D, A			; Save count
+
+	LD A, (LINE)		; If current LINE is outside scroll window,
+	LD B, A			; ignore operation.  Also leave LINE laying
+	LD C, A			; around all over for later code.
+
+	LD HL, SCRMIN		; Check for above window
+	CP A, (HL)		; LINE-SCRMIN
+	JP M, ANSILP
+
+	LD HL, SCRMAX		; Check for underneath window
+	DEC A
+	CP A, (HL)		; LINE-(SCRMAX+1) .ge. 0?
+	JP P, ANSILP
+
+	LD A, (MODEI)		; Vertical Editing Mode determines
+	BIT BITNUM(MI.VEM), A	;   whether lines above move up
+	JP NZ, CSI08A		;   or lines below move down
+
+	LD C, (HL)		; C = SCRMAX
+	LD A, D			; Scroll distance = lines to insert
+	NEG; A			; Move lines down
+	CALL SCROLL		; Do line insert
+	JP ANSILP
+
+CSI08A:	LD A, (SCRMIN)
+	LD B, A			; Insert above, select window
+	LD A, D			; Scroll distance = lines to insert
+	CALL SCROLL		; Do line deletion
+	JP ANSILP
+; <esc> [ Pn P		(Delete Characters)
+
+CSI010:	CALL GETONE		; Get character count parameter
+	JP NZ, ANSILP
+	CALL DODCH		; Delete that many characters
+	JP ANSILP
+
+; <esc> [ pn c		(Request Device attributes)
+
+CSI011: CALL PARDEC
+	JP NZ, ANSILP
+	LD A, (PARAM)
+	TSTA			; Pn must be zero
+	JP NZ, ANSILP
+
+ESC014:	LD HL, ESC14M		; Send canned message
+	LD B, ESC14L
+	CALL SNDMSG
+	JP ANSILP
+
+ESC14M:	ASCII ~[?1;0c~
+	ESC14L=.-ESC14M
+; <esc> [ ps g		(Tabulation clear)
+
+CSI013:	CALL PARDEC		; Clear one or all tab stops?
+	JP NZ, ANSILP
+	LD A, (PARAM)
+
+	CP A, 0			; Does he want to clear tab stop at this col?
+	JP Z, CSIT3		; Jump if he does
+	CP A, 3			; Does he want to clear all tab stops?
+	JP Z, CSIT4		; Jump if he does
+	JP ANSILP		; Anything else we will ignore
+
+CSIT3:	LD A, (COLUMN)		; Get column to clear
+	CALL CLRSTP		; Clear the column
+	JP ANSILP
+
+CSIT4:	CALL INISTP		; Clear all tab stops
+	JP ANSILP
+
+; <esc> [ ps n			(Device Status Report)
+
+CSI017:	CALL PARDEC
+	JP NZ, ANSILP
+	LD A, (PARAM)
+
+	CP A, 5			; Please report device status
+	JP Z, CSIT5
+	CP A, 6			; Please report cursor position
+	JP Z, CSIT6
+	JP ANSILP
+
+; <esc> [ 5 n			(Request status report)
+
+CSIT5:	LD HL, CSIT5M		; Output canned message
+	LD B, CSIT5L
+	CALL SNDMSG
+	JP ANSILP
+
+CSIT5M:	ASCII ~[0n~
+	CSIT5L=.-CSIT5M
+
+; <esc> [ 6 n			(Cursor position report)
+
+CSIT6:	LD A, ESC		; Send $[
+	CALL PUTXMT
+	LD A, '['
+	CALL PUTXMT
+	LD A, (LINE)		; Send line number
+	INC A			; His line numbers begin at 1
+	CALL SNDEC2
+	LD A, ';'		; Delimiter between line/column
+	CALL PUTXMT
+	LD A, (COLUMN)		; Send column number
+	INC A			; His line numbers begin at 1
+	CALL SNDEC2
+	LD A, 'R'		; Send Final character
+	CALL PUTXMT
+	JP ANSILP
+
+; SNDEC2 - Output number in A to host in decimal.
+;	Number must be in range 0-99
+
+SNDEC2:	LD C, 80		; Divide by 10
+	LD B, 4			; Generating 4 bits
+SNDECL:	CP A, C			; Can subtract?
+	JP C, SNDECN		; If not, set carry
+	SUB A, C		; Yes, do so, clear carry
+SNDECN:	CCF			; Carry should be 1 if subtract done
+	RLA			; Move carry into quotient, shift remainder
+	DJNZ SNDECL		; 4 itterations
+
+	LD B, A			; Save a copy of least significant digit
+	AND A, 15		; Output MS digit
+	JP Z, SNDEC0		; Suppress leading 0
+	ADD A, '0'		; Convert to ASCII
+	CALL PUTXMT		; Output
+SNDEC0:	LD A, B			; Get LS digit
+	RRA			; it is in most significant 4 bits
+	RRA
+	RRA
+	RRA
+	AND A, 15
+	ADD A, '0'
+	JP PUTXMT		; Output and return
+; <esc> [ pn; pn r		(Define scrolling region)
+
+CSI018:	CALL PARDEC		; Decode parameters
+	JP NZ, ANSILP
+
+	LD A, (PARAM)		; Screen minimum
+	TSTA			; Check for zero
+	JP Z, CSIT7
+	DEC A
+CSIT7:	CP A, HEIGHT		; Check for too big
+	JP NC, ANSILP
+	LD B, A			; We will need it later
+
+	LD A, (PARAM+1)		; Screen maximun
+	TSTA			; Check for zero
+	JP NZ, CSIT8
+	LD A, HEIGHT		; Default to 25
+CSIT8:	DEC A
+	CP A, HEIGHT		; Check for too big
+	JP NC, ANSILP
+	CP A, B			; Check for min greater-than max
+	JP C, ANSILP
+	LD (SCRMAX), A		; Store new screen window
+	LD A, B
+	LD (SCRMIN), A
+	CALL SCRHOM		; Home cursor
+	JP ANSILP
+
+; <esc> [ pn; pn s		(Select terminal parameters)
+
+CSI019:	CALL PARDEC		; Get parameters
+	JP NZ, ANSILP
+	LD A, (PARAM)
+
+; <esc> [  1; pn s		(Select baud rate)
+
+	CP A, 1
+	JP NZ, CSI19A
+	LD A, (PARAM+1)		; pn = 1  baud = 110
+	TSTA			;      2	 150
+	JP Z, ANSILP		;      3	 300
+	CP A, 14		;      4	 600
+	JP NC, ANSILP		;      5	1200
+	LD B, A			;      6	1800
+	LD A, (MODES)		;      7	2000
+	AND A, ~P1.BR		;      8	2400
+	OR A, B			;      9	3600
+	LD (MODES), A		;     10	4800
+	JP CSI19Z		;     11	7200
+				;     12	9600
+				;     13       19200
+
+; <esc> [  2; pn s		(Select parity)
+
+CSI19A:	CP A, 2
+	JP NZ, CSI19C
+	LD A, (PARAM+1)
+	TSTA			; Allowed values for pn are 1 to 5.
+	JP Z, ANSILP		; Ignore all else.
+	CP A, 6
+	JP NC, ANSILP
+	DEC A
+	RLCA			; Position parity bits
+	RLCA
+	RLCA
+	RLCA
+	LD B, A
+	LD A, (MODES)
+	AND A, ~P1.PTY		; Mask off old parity bits
+	OR A, B			; Or on the new requested bits.
+	LD (MODES), A
+	JP CSI19Z
+
+; <esc> [  3; pn s		(Select number of data bits)
+
+CSI19C:	CP A, 3
+	JP NZ, ANSILP
+	LD A, (PARAM+1)
+	LD HL, MODES		; Only 1 and 2 are allowed.
+	CP A, 1
+	JP NZ, CSI19D
+	RES BITNUM(P1.78), (HL)	; 1 is 7 data bits.
+	JP CSI19Z
+CSI19D:	CP A, 2
+	JP NZ, ANSILP
+	SET BITNUM(P1.78), (HL) ; 2 is 8 data bits.
+
+CSI19Z:	DI			; Can't interrupt IUART with UART request
+	CALL IUART		; Re-initialize the uart.
+	EI
+	JP ANSILP
+; <esc> [ ps; ps; ps...ps h	(Set mode)
+
+CSI014:	LD HL, SRGTYP
+	JP CSI030
+
+; <esc> [ ps; ps; ps...ps l	(Reset mode)
+
+CSI015: LD HL, SRGTYP+6
+	JP CSI030
+
+; <esc> [ ps; ... ; ps m	(Select Graphic Rendition)
+
+CSI016:	LD HL, SRGTYP+12
+	JP CSI032
+
+
+CSI030:	LD A, (IX+0)		; Check first character for '?'
+	CP A, '?'
+	JP NZ, CSI031
+
+	INC IX			; Process DEC modes
+	LD A, (PARCNT)
+	DEC A
+	LD (PARCNT), A
+	JP M, ANSILP
+
+	INC HL			; Adjust HL to point to DEC tables
+	INC HL
+	JP CSI032
+
+CSI031:	CP A, @76		; Right angle bracket
+	JP NZ, CSI032
+
+	INC IX			; Process Heathkit modes
+	LD A, (PARCNT)
+	DEC A
+	LD (PARCNT), A
+	JP M, ANSILP
+
+	INC HL			; Adjust HL to point to Heathkit tables
+	INC HL
+	INC HL
+	INC HL
+
+CSI032:	CALL PARDEC
+	JP NZ, ANSILP
+	LD IX, PARAM
+
+	PUSH HL
+	POP IY
+
+CSI033:	CALL GETPAR
+	JP M, ANSILP
+
+	LD L, (IY+0)		; HL:== Table address
+	LD H, (IY+1)
+	LD C, (IY+0+SRGLEN)	; BC:== Table length
+	LD B, (IY+1+SRGLEN)
+
+	JP SCHAR		; Jump to routine specified by character
+
+SRGTYP:	WORD SMT, DECSMT, HTHSMT, RMT, DECRMT	; Table addresses
+	WORD HTHRMT, SGRT
+	SRGLEN=.-SRGTYP
+	WORD SML, DECSML, HTHSML, RML, DECRML	; Table lengths
+	WORD HTHRML, SGRL
+	DEFINE X(CHAR, ADDR)
+<	BYTE CHAR
+	WORD ADDR>
+
+SMT:	X 2,  SM002
+	X 4,  SM004
+	X 7,  SM007
+	X 12, SM012
+	X 20, SM020
+	X 0, CSI033
+
+	SML= <.-SMT>/3
+
+RMT:	X 2,  RM002
+	X 4,  RM004
+	X 7,  RM007
+	X 12, RM012
+	X 20, RM020
+	X 0, CSI033
+
+	RML= <.-RMT>/3
+
+DECSMT:	X 1, DSM001
+	X 5, DSM005
+	X 6, DSM006
+	X 7, DSM007
+	X 0, CSI033
+
+	DECSML= <.-DECSMT>/3
+
+DECRMT:	X 1, DRM001
+	X 2, VT52MD			; Become a VT52 again
+	X 5, DRM005
+	X 6, DRM006
+	X 7, DRM007
+	X 0, CSI033
+
+	DECRML= <.-DECRMT>/3
+
+HTHSMT:	X 2, HSM002			; Key click
+	X 3, HSM003			; Page Hold
+	X 4, HSM004			; No Scroll
+	X 6, HSM006			; Keypad shifted
+	X 7, ESC012			; Alternate keypad
+	X 9, SM020			; Auto CR on receipt of LF
+	X 10, HSM010			; Xon/Xoff enabled
+	X 11, HSM011			; Bell
+	X 12, MONMDA			; Display all characters in ASCII
+	X 13, MONMDH			; Display all characters in HEX
+	X 0, CSI033
+
+	HTHSML= <.-HTHSMT>/3
+
+HTHRMT:	X 2, HRM002
+	X 3, HRM003
+	X 4, HRM004
+	X 6, HRM006
+	X 7, ESC013
+	X 9, RM020
+	X 10, HRM010
+	X 11, HRM011
+	X 0, CSI033
+
+	HTHRML= <.-HTHRMT>/3
+
+SGRT:	X 0, GM000
+	X 7, GM007
+	X 99, CSI033
+
+	SGRL= <.-SGRT>/3
+
+; Lock / Unlock -- Keyboard
+
+SM002:	LD HL, MODEK
+	SET BITNUM(MK.KID), (HL)
+	JP CSI033
+
+RM002:	LD HL, MODEK
+	RES BITNUM(MK.KID), (HL)
+	JP CSI033
+
+; Insert / Replacement Mode
+
+SM004:	LD HL, MODED
+	SET BITNUM(MD.INS), (HL)
+	JP CSI033
+
+RM004:	LD HL, MODED
+	RES BITNUM(MD.INS), (HL)
+	JP CSI033
+
+; Set Vertical Editing Mode
+
+SM007:	LD HL, MODEI
+	SET BITNUM(MI.VEM), (HL)
+	JP CSI033
+
+RM007:	LD HL, MODEI
+	RES BITNUM(MI.VEM), (HL)
+	JP CSI033
+
+; Set / Reset -- Local Echo
+
+SM012:	LD HL, MODEJ			; Turn on local echo
+	RES BITNUM(MJ.ECO), (HL)
+	JP CSI033
+
+RM012:	LD HL, MODEJ
+	SET BITNUM(MJ.ECO), (HL)
+	JP CSI033
+
+; Set / Reset -- Line Feed   New Line Mode
+
+SM020:	LD HL, MODEI
+	SET BITNUM(MI.NLIN), (HL)
+	JP CSI033
+
+RM020:	LD HL, MODEI
+	RES BITNUM(MI.NLIN), (HL)
+	JP CSI033
+
+; Set / Reset -- Curson Key Mode
+
+DSM001:	LD HL, MODEK
+	SET BITNUM(MK.CKM), (HL)
+	JP CSI033
+
+DRM001:	LD HL, MODEK
+	RES BITNUM(MK.CKM), (HL)
+	JP CSI033
+
+; Set / Reset -- Reverse screen video
+
+DSM005:	LD HL, MODED
+	BIT BITNUM(MD.RV1), (HL)
+	JP NZ, CSI033
+	SET BITNUM(MD.RV1), (HL)
+	JP REVALL
+
+DRM005:	LD HL, MODED
+	BIT BITNUM(MD.RV1), (HL)
+	JP Z, CSI033
+	RES BITNUM(MD.RV1), (HL)
+
+REVALL:	LD HL, VRAM			; Reverse all of video RAM
+	LD BC, -<VRAMM+1>		; Number of bytes to reverse
+	LD D, $80			; Bit to complement
+REVLOP:	LD A, (HL)			; Complement bit 8
+	XOR A, D
+	LD (HL), A			; And store back
+	INC HL				; On to next character
+	INC C				; Count characters
+	JP NZ, REVLOP
+	INC  B				; Need full 16 bit increment once
+	JP NZ, REVLOP			; and awhile.
+
+	JP CSI033
+
+; Set / Reset -- Orgin Mode
+
+DSM006:	LD HL, MODEI
+	SET BITNUM(MI.ORG), (HL)
+	CALL SCRHOM
+	JP CSI033
+
+DRM006:	LD HL, MODEI
+	RES BITNUM(MI.ORG), (HL)
+	CALL SCRHOM
+	JP CSI033
+
+; Set / Reset -- Wraparound Mode
+
+DSM007:	LD HL, MODED
+	SET BITNUM(MD.WRP), (HL)
+	JP CSI033
+
+DRM007:	LD HL, MODED
+	RES BITNUM(MD.WRP), (HL)
+	JP CSI033
+
+; Set / Reset -- Key click
+
+HSM002:	LD HL, MODEK
+	SET BITNUM(MK.TIC), (HL)
+	JP CSI033
+
+HRM002:	LD HL, MODEK
+	RES BITNUM(MK.TIC), (HL)
+	JP CSI033
+
+; Set / Reset -- Page Hold
+
+HSM003:	LD HL, MODEJ
+	SET BITNUM(MJ.PAG), (HL)
+	JP CSI033
+
+HRM003:	LD HL, MODEJ
+	RES BITNUM(MJ.PAG), (HL)
+	JP CSI033
+
+; Set / Reset -- No scroll
+
+HSM004:	LD HL, MODEJ
+	SET BITNUM(MJ.NSC), (HL)
+	JP CSI033
+
+HRM004:	LD HL, MODEJ
+	RES BITNUM(MJ.NSC), (HL)
+	JP CSI033
+
+; Set / Reset -- Keypad shifted
+
+HSM006: LD HL, MODEK
+	SET BITNUM(MK.KPS), (HL)
+	JP CSI033
+
+HRM006: LD HL, MODEK
+	RES BITNUM(MK.KPS), (HL)
+	JP CSI033
+
+; Enable / Disable -- Xon/Xoff
+
+HSM010:	LD HL, MODEJ
+	SET BITNUM(MJ.XON), (HL)
+	JP CSI033
+
+HRM010:	LD HL, MODEJ
+	RES BITNUM(MJ.XON), (HL)
+	JP CSI033
+
+; Enable / Disable -- Bell
+
+HSM011: LD HL, MODEJ
+	SET BITNUM(MJ.BEL), (HL)
+	JP CSI033
+
+HRM011:	LD HL, MODEJ
+	RES BITNUM(MJ.BEL), (HL)
+	JP CSI033
+
+; Set / Reset -- Reverse Video Character Attribute
+
+GM000:	LD HL, MODED
+	RES BITNUM(MD.REV), (HL)
+	JP CSI033
+
+GM007:	LD HL, MODED
+	SET BITNUM(MD.REV), (HL)
+	JP CSI033
+; Read one parameter in A
+;	Defaults to 1
+;	Return NZ if error
+
+GETONE:	CALL PARDEC		; Decode parameter string
+	RET NZ			; If error reading parameters
+	LD A, (PARAM)		; Pick up the parameters
+	TSTA			; Check to see if 0
+	JP NZ, GETON1		; If not, leave as is
+	LD A, 1			; Default to 1
+GETON1:	CP A, A			; Zero flag to zero
+	RET
+
+; Return next parameter in A
+;	IX points to next parameter in PARAM array
+;	Return minus if no more values
+
+GETPAR:	LD HL, NUMCNT		; Any more parameters?
+	DEC (HL)
+	RET M
+	LD A, (IX+0)		; Pick up the parameters
+	INC IX
+	RET
+
+; BADCSI- found a bad character in CSI sequence
+; flush CSI sequence
+
+BADCSI:	CP CTLZ			; If control z or x cancel CSI sequence
+	JP Z, ABORT
+	CP CTLX
+	JP Z, ABORT
+	CP ESC			; If escape, goto ANSESC
+	JP Z, ANSESC
+	CP $40			; If character is $40- $7E goto ANSILP
+	JP C, BADCS1
+	CP $7F
+	JP C, ANSILP
+BADCS1:	CALL NXTPRT
+	JP BADCSI
+
+; Abort an escape/CSI sequence
+
+ABORT:	LD A, CTLX		; Load error character
+	CALL DISCHR		; Display error character
+	JP ANSILP
+; Decode alphanumeric characters to numbers
+;
+; Entry:	IX = Address of parameter characters
+;		PARCNT = Number of parameter characters
+;
+; Exit:		PARAM = converted characters to numbers
+;		NUMCNT = Number of parameters
+;		Zero flag = Not-zero if bad string
+;
+; Uses:		A, B, C, D, E, IX, IY
+
+PARDEC:	LD IY, PARAM		; Where to store parameters
+	LD A, (PARCNT)		; D:== PARCNT
+	LD D, A
+	LD E, 0			; E:== Count of parameters (NUMCNT)
+
+PAR1.0:	LD B, 0			; Build parameter in B
+
+PAR1.1:	DEC D			; Got another character?
+	JP M, PAR1.3
+	LD A, (IX+0)		; CHARACTER:== PARAM(PARCNT)
+	INC IX
+
+	CP '0'			; IF ('0' .LE. CHARACTER .LE. '9') THEN
+	JP C, PAR1.2		; .
+	CP '9'+1		; .
+	JP NC, PAR1.2		; .
+
+	SUB A, '0'		; . DIGIT:== CHARACTER - '0'
+	LD C, A			; .
+	LD A, B			; . IF (VALUE .GT. 25) THEN !Check for overflow
+	CP A, 26		; . .
+	JP C, PAR1.4		; . .
+	LD B, 255		; . . VALUE:== 255
+	JP PAR1.5		; . ELSE
+PAR1.4:	SLA B			; . . VALUE:== VALUE * 10
+	LD A, B			; . .
+	SLA A			; . .
+	SLA A			; . .
+	ADD A, B		; . .
+	ADD A, C		; . . VALUE:== VALUE + DIGIT
+	JP NC, PAR1.5		; . . IF (VALUE .GT. 255) THEN
+	LD A, 255		; . . .VALUE:== 255
+				; . . END IF
+PAR1.5:	LD B, A			; . END IF
+	JP PAR1.1		; ELSE
+
+PAR1.2:	CP A, ';'		; . IF (CHARACTER .NE. ';') THEN RETURN
+	RET NZ			; .                ! Zero flag cleared
+	LD (IY+0),B		; . PARAM(NUMCNT):== VALUE
+	INC IY			; .
+	INC E			; . NUMCNT:== NUMCNT + 1
+				; END IF
+	JP PAR1.0		; Continue till out of numbers
+
+PAR1.3:	LD (IY+0),B		; PARAM(NUMCNT):== VALUE
+	INC IY
+	INC E			; NUMCNT:== NUMCNT + 1
+	LD A, E
+	LD (NUMCNT),A		; Store NUMCNT
+	CP A, 1			; Make sure that we have at least two values.
+	JP NZ, PAR1.6
+	LD (IY+0), 0
+PAR1.6:	CP A, A			; Set zero flag
+	RET
+	SUBTTL VT52 -- Display character processing
+
+VT52MD:	LD HL, MODEK		; Keyboard flags
+	RES BITNUM(MK.ANS), (HL); Clear ANSI keyboard mode
+
+	LD HL, G0CHAR		; Set G0 character set to ASCII
+	LD (HL), 'B'
+	LD HL, G1CHAR		; Set G1 character set to graphics
+	LD (HL), '0'
+	CALL SETG0		; Select G0 character set (non-graphics)
+
+VT52LP:	CALL NXTPRT		; Get printing character or escape
+	CP A, ESC		; Is it an escape sequence?
+	JP Z, ESCSEQ		; If so, go process it
+	CALL DISCHR		; Else, display character
+	JP VT52LP
+
+; Seen ESCAPE
+
+ESCSEQ:	CALL NXTPRT		; Get next character of escape sequence
+	LD HL, ESCTBL		; Search table for escape sequences
+	LD BC, ESCLEN
+	CALL SCHAR		; Go to escape seq processor
+	JP VT52LP
+	SUBTTL VT52 -- Character dispatch tables
+
+	DEFINE X (char, addr)
+<	BYTE char
+	WORD addr>
+
+; VT52 Escape sequences (first character after escape)
+
+ESCTBL:	X 'A', SCRSUP		; Cursur up
+	X 'B', SCRSDN		; Cursor down
+	X 'C', SCRSRT		; Cursor right
+	X 'D', SCRSLT		; Cursor left
+	X 'E', DOESCE		; Erase page
+	X 'F', SETG1		; Select special character set
+	X 'G', SETG0		; Select ASCII character set
+	X 'H', SCRHOM		; Cursor to home
+	X 'I', SREVLF		; Reverse line feed
+	X 'J', SERSES		; Erase to end of screen
+	X 'K', SERSEL		; Erase to end of line
+	X 'p', SREVV		; Set reverse video (H19 sequence)
+	X 'q', SNORMV		; Set normal video (H19 sequence)
+	X 'Y', SCRSAD		; Direct cursor address
+	X 'Z', SIDENT		; Identify
+	X '=', SETALT		; Enter alternate keypad
+	X @76, SETNUM		; Exit alternate keypad
+	X @74, SANSI		; Enter ANSI mode
+	X   0, CPOPJ
+
+	ESCLEN= <.-ESCTBL>/3	; Length of escape sequence table
+
+
+; VT52 Direct cursor addressing
+
+SCRSAD:	CALL NXTPRT		; Get line number
+	SUB A, 32		; Convert to line number (0-24)
+	LD B, A
+	PUSH BC
+	CALL NXTPRT		; Get column number
+	POP BC
+	SUB A, 32		; Convert to column number (0-79)
+	LD C, A
+	JP DOCUP		; Set cursor position
+
+; Enter ANSI mode
+
+SANSI:	POP BC			; Adjust stack pointer
+	JP ANSMOD		; and enter ANSI program
+	SUBTTL Monitor Mode
+
+; ASCII Monitor Mode
+
+MONMDA:
+
+ASCLP:	CALL NXTCHR		; Get character
+	LD HL, MODEJ		; See if we've entered setup mode
+	BIT BITNUM(MJ.STUP), (HL)
+	JP NZ, ANSMOD		; If so, go back to ANSI Mode & ignore a character
+	AND A, $7F		; Monitor ASCII ignores parity bit
+
+	PUSH AF
+
+	CP A, 32		; Control character?
+	JP NC, ASC001
+	ADD A, $80+'@'		; Make printable and reverse video
+ASC001:
+	CALL DISIMG		; Display
+	POP AF
+
+	CP A, LF		; Just sent line feed?
+	JP NZ, ASCLP
+	CALL DONEL		; then go to next line
+	JP ASCLP
+
+; HEX Monitor Mode
+
+MONMDH:
+
+HEXLP:	CALL NXTCHR		; Get next character
+	LD HL, MODEJ		; See if we've entered setup mode
+	BIT BITNUM(MJ.STUP), (HL)
+	JP NZ, ANSMOD		; If so, go back to ANSI Mode & ignore a character
+
+	PUSH AF
+	RRA			; Display character in HEX
+	RRA			; Get left digit
+	RRA
+	RRA
+	CALL HEXDIS		; And display
+	POP AF
+	CALL HEXDIS		; display right digit
+
+	LD A, ' '		; Separate characters with space
+	CALL DISIMG
+
+	LD A, (COLUMN)		; Wraparound on even number of bytes
+	CP A, 78		; when 3 columns used per byte
+	CALL NC, DONEL
+	JP HEXLP
+
+; Display nibble in hex
+
+HEXDIS:	AND A, $0F		; Mask all but nibble
+	ADD A, '0'		; Convert to ASCII
+	CP A, '9'+1		; If A-F
+	JP C, DISIMG
+	ADD A, 'A'-<'9'+1>	; Add a bit more
+
+; Display a character image (No attributes are other funny stuff)
+; Auto-wraps at column 80
+;	A has character
+
+DISIMG:	LD E, A			; E:== character to display
+
+; Store character in display RAM
+
+	LD A, (LINE)		; Get coordinates of cursor
+	LD B, A			; B:== line
+	LD A, (COLUMN)
+	LD C, A			; C:== column
+	CALL CNVRT		; HL:== position of cursor in memory
+
+	LD (HL), E		; Store character
+
+; Advance cursor
+
+	LD A, C			; A:== COLUMN
+	INC A
+	LD (COLUMN), A		; COLUMN:== C
+	CP A, WIDTH		; Have we reached last column
+	CALL Z, DONEL		; If so, do <cr><lf>
+	RET
+	SUBTTL SETUP Mode
+
+; Macro to store a parameter value in array SETVAL
+; HL is address of next byte of array
+
+	DEFINE STOIT <
+	LD (HL), A
+	INC HL>
+
+; Subroutine STOBIT
+;	Store a bit in SETVAL array.
+;	Check the bit, then invoke STOBIT.
+;	If Z, store 0, if NZ, store 1.
+
+STOBIT:	LD A, 0				; A:=0
+	JP Z, STOB2			; If NZ, A:=1
+	INC A
+STOB2:	STOIT				; Store in SETVAL
+	RET
+
+
+SETUP:
+
+; Initialize SETVAL table to current status
+; For each parameter, look at the flags to figure out its current value
+; as an integer (0-whatever).  Store this integer in SETVAL.
+;
+; When parameters are changed, this integer is incremented and used
+; as an index into VALUES text string.  When entry is not found (index too
+; big, index is set to 0 and retried).  VALUES provides text to send to
+; the terminal which sets the parameter and updates the menu item on the
+; screen.
+
+	LD HL, SETVAL			; Where to store values
+
+	LD A, (MODES)			; Baud rate 110/150/300/600/1200
+	LD B, A				;  1800/2000/2400/3600/4800/7200
+	AND A, P1.BR			;  9600/19.2k
+	DEC A				; Codes in MODES are 1,2,...,13
+	STOIT				; Baud rate code here is 0,1,...,12
+
+	BIT BITNUM(P1.78), B		; Data bits	7/8
+	CALL STOBIT			; Store 0 or 1
+
+	LD A, B				; Parity       Even/Odd/Mark/Space/None
+	AND A, P1.PTY
+	RRA
+	RRA
+	RRA
+	RRA
+	STOIT
+
+	LD A, (MODEJ)			; Local Echo	On/Off
+	LD B, A
+	BIT BITNUM(MJ.ECO), B
+	CALL STOBIT
+
+	BIT BITNUM(MJ.XON), B		; Xon/Xoff	Enabled/Disabled
+	CALL STOBIT
+
+	LD A, (MODEK)			; Key Click	On/Off
+	LD C, A
+	BIT BITNUM(MK.TIC), C
+	CALL STOBIT
+
+	BIT BITNUM(MK.KID), C		; Keyboard	Enabled/Diabled
+	CALL STOBIT
+
+	LD A, C				; Keypad Mode	Numeric/Shifted/Alt
+	AND A, MK.KPA+MK.KPS
+	RRCA
+	CP A, 3				; Shifted-alternate not allowed
+	JP NZ, SETUP1
+	LD A, MK.KPS/2			; Forces shifted
+SETUP1:	STOIT
+
+	LD A, (MODED)			; Autowrap	On/Off
+	LD D, A
+	BIT BITNUM(MD.WRP), A
+	CALL STOBIT
+
+	LD A, (MODEI)			; New Line	On/Off
+	LD E, A
+	BIT BITNUM(MI.NLIN), A
+	CALL STOBIT
+
+	LD A, 0
+	BIT BITNUM(MJ.PAG), B		; Hold Mode	Off/No Scroll
+	JP Z, STUP1A			;		Hold Page/Page held
+	OR A, 2
+STUP1A:	BIT BITNUM(MJ.NSC), B
+	JP Z, STUP1B
+	INC A
+STUP1B:	STOIT
+
+	BIT BITNUM(MD.RV1), D		; Screen 	Normal/Reverse
+	CALL STOBIT
+
+	BIT BITNUM(MD.G1), D		; Font		Graphics/Alpha
+	CALL STOBIT
+
+	BIT BITNUM(MJ.BEL), B		; Bell		On/Off
+	CALL STOBIT
+
+	LD A, (HL)			; Check for previously in monitor mode
+	CP A, 2				; If so, do not change mode in SETVAL
+	JP NC, STUP1C
+	BIT BITNUM(MK.ANS), C		; Terminal Mode	VT52/ANSI
+	CALL STOBIT
+	JR STUP1D
+STUP1C:	INC HL				; Was monitor mode, leave untouched
+STUP1D:
+
+; Display current values on screen
+
+	LD HL, FORM			; Display form and put terminal in
+	CALL SETSTR			;   ANSI mode
+
+	CALL DISTAB			; Display current tab stops
+
+	LD HL, SETCNT			; Fill form with values from SETVAL
+	LD (HL), 0
+SETIN1:	LD A, (SETCNT)
+	CALL FILL			; Display and set this value
+	LD HL, SETCNT			; (Set to same as it was)
+	INC (HL)
+	LD A, (HL)
+	CP A, SETVLL
+	JP C, SETIN1			; Loop through each menu item
+
+	CLRA				; Set current position to top line
+	LD (SETCNT), A
+	CALL FILL
+; Loop thru menu changes
+
+SETU2:	CALL SETINP			; Read a key character
+	CP A, @30			; Cursor up?
+	JP Z, MENUUP
+	CP A, @22			; Cursor down?
+	JP Z, MENUDN
+	CP A, @34			; Enter?
+	JP Z, MENUCH
+	CP A, @04			; Setup?
+	JP NZ, SETU2			; Ignore all else, quit on SETUP
+
+; EXIT from SETUP mode (Setup Key typed)
+
+SETU3:	LD HL, KILFRM			; Erase form
+	CALL SETSTR
+
+; Set terminal modes which are not set in table (VALUES)
+
+	LD A, (SETVAL+SV.WRP)		; Get wraparound flag
+	TSTA				; Check for wraparound to be on
+	JP Z, SETU3A
+	LD HL, STRWRP			; Should be set, we had cleared it
+	CALL SETSTR			; so set it.
+SETU3A:
+	LD A, (SETVAL+SV.G1)		; Get G0/G1 flag
+	TSTA				; Check for G1 (graphics) desired
+	JP Z, SETU3B
+	LD HL, STRG1			; Should be set, we cleared it
+	CALL SETSTR
+SETU3B:
+	LD A, (SETVAL+SV.ANS)		; Get terminal mode
+	TSTA				; Check for desired mode to be VT52
+	JP NZ, SETU4
+	LD HL, VT52ST			; Set VT52 mode
+	JP SETU7
+
+SETU4:	CP A, 2				; Desired mode ASCII Monitor?
+	JP NZ, SETU6
+	LD HL, MONAST			; Set monitor ASCII mode
+	JP SETU7
+
+SETU6:	CP A, 3				; Desired mode HEX Monitor?
+	JP NZ, SETU5
+	LD HL, MONHST			; Set monitor HEX mode
+
+SETU7:	CALL SETSTR			; Send mode set string
+
+SETU5:	LD HL, MODEJ			; Clear setup mode
+	RES BITNUM(MJ.STUP), (HL)
+	CALL RETDIS			; Go back to terminal
+	JP SETUP			; Until enter setup mode again
+
+; CSI sequence to set wrap
+
+STRWRP:	ASCII ~[?7h~
+	BYTE $80
+
+; Control character to set G1 mode
+
+STRG1:	BYTE @16, $80
+
+; Erase screen before leaving SETUP mode
+
+KILFRM:	ASCII ~[H[J~
+	BYTE $80			; End text
+
+; Set VT52 mode
+
+VT52ST:	ASCII ~[?2l~
+	BYTE $80
+
+; Set Monitor ASCII <
+
+MONAST:	ASCII ~[>12h~
+	BYTE $80
+
+; Set Monitor HEX <
+
+MONHST:	ASCII ~[>13h~
+	BYTE $80
+; Move up on menu
+
+MENUUP:	LD A, (SETCNT)			; Current menu item
+	DEC A				; Up 1
+	JP P, MUUP1			; Stop at top
+	LD A, SETVLL-1			; Wrap around to bottom
+MUUP1:	LD (SETCNT), A
+	CALL FILL			; Move to new line
+	JP SETU2
+
+; Move down on menu
+
+MENUDN:	LD A, (SETCNT)			; Current menu item
+	INC A				; Down 1
+	CP A, SETVLL
+	JP NC, SETTAB			; Escape to tab setting at bottom
+	LD (SETCNT), A
+	CALL FILL			; Move to new line
+	JP SETU2
+
+; Toggle menu item
+
+MENUCH:	LD A, (SETCNT)			; Current menu item
+	LD B, A				; Save in B
+
+	LD HL, SETVAL			; Change value in SETVAL array
+	ADD A, L
+	LD L, A
+	INC (HL)			; FILL will handle wraparound
+
+	LD A, B				; Get back menu item number
+	CALL FILL			; Update screen & terminal
+	JP SETU2
+; Tab setting program
+
+SETTAB:	LD HL, STR24			; Move down to tab stop line
+	CALL SETSTR
+
+; Loop thru columns, allowing tab stops to be toggled
+
+SETABL:	CALL SETINP			; Read key character
+	CP A, @24			; Cursor left?
+	JP Z, MENUL
+	CP A, @26			; Cursor right?
+	JP Z, MENUR
+	CP A, @34			; Enter to toggle tab stop?
+	JP Z, MENUT
+	CP A, @20			; "0" on keypad to clear all stops?
+	JP Z, MENUC
+	CP A, '	'			; TAB key to go to next stop?
+	JP Z, MENUHT
+	CP A, CR			; Carriage Return?
+	JP Z, MENUCR
+	CP A, @04			; Leave SETUP mode?
+	JP Z, SETU3			; Go to exit-setup mode routine
+	CP A, @22			; Cursor down?
+	JP Z, SETABT
+	CP A, @30			; Cursor up?
+	JP Z, SETABB
+	JP SETABL			; Ignore all other keys
+
+SETABT:	LD A, 0				; Set menu to top item
+	JR SETABQ
+
+SETABB:	LD A, SETVLL-1			; Set menu to last item before tabs
+
+SETABQ:	LD (SETCNT), A
+	CALL FILL			; Update screen
+	JP SETU2			; And resume normal menu processing
+
+; Cursor left
+
+MENUL:	LD A, BS
+	CALL SETOUT			; Move cursor back one
+	JP SETABL
+
+; Cursor right
+
+MENUR:	LD HL, STRFWD			; Non-destructive space
+	CALL SETSTR
+	JP SETABL
+
+; Toggle tab stop
+
+MENUT:	LD A, (COLUMN)			; Locate tab stop in table
+	PUSH AF				; Remember tab stop location
+	CALL TABLOC
+	XOR A, (HL)			; Toggle it
+	LD (HL), A
+	CALL DISTAB			; Display stop line over
+	POP AF				; Restore cursor position
+	LD (COLUMN), A
+	JP SETABL			; Also, move cursor right
+
+; Clear all tab stops
+
+MENUC:	CALL INISTP			; Clear all stops
+	CALL DISTAB			; And update screen
+MENUCR:	LD HL, STR24			; Move back to left
+	CALL SETSTR
+	JP SETABL
+
+; Move to next tab stop
+
+MENUHT:	LD HL, STRHT			; Do a tab
+	CALL SETSTR
+	JP SETABL
+
+STRFWD:	ASCII ~[C~
+	BYTE $80
+
+STRHT:	ASCII	~	~
+	BYTE $80
+; Output tab stop line (Line with T's at each tab stop)
+
+DISTAB:	LD HL, STR24			; Set cursor to line 24
+	CALL SETSTR
+
+; Loop thru columns 1-80
+
+DSTAB1:	LD A, (COLUMN)			; See if tab stop set on current column
+	CP A, WIDTH-1			; Remember for later if last column
+	PUSH AF				; Save Z flag
+	CALL TABLOC			; Locate tab stop
+	AND A, (HL)			; Mask out all but tab stop
+	LD A, ' '			; If stop not set, output space
+	JP Z, DSTAB2
+	LD A, 'T'			; Else, mark tabs with "T"
+DSTAB2:	CALL SETOUT			; Type character, advance column
+	POP AF				; Get back Z flag
+	JP NZ, DSTAB1			; If that wasn't column 80, continue
+	RET
+
+STR24:	ASCII ~[24H~
+	BYTE $80			; Terminate string
+; FILL	Set attribute and display on screen.
+;	Output text from VALUES.
+;
+;	A	  Menu item number.
+;	SETVAL(A) Current value.
+;		  If value is to large (not found in VALUES), reset to 0.
+
+FILL:	LD D, A				; D:== menu item number
+	LD HL, SETVAL			; E:== SETVAL (D)
+	ADD A, L			;   == attributes current value
+	LD L, A
+	LD E, (HL)
+
+	LD A, D				; Search for E occurences of menu
+	OR A, $80			;   item number
+	LD HL, VALUES
+	LD BC, VALUEL
+FILL1:	CPIR
+	JP PE, FILL2			; Jump if found this time
+
+	LD HL, SETVAL			; If not found, set current value to 0
+	LD A, D
+	ADD A, L			; This is the wraparound when
+	LD L, A				; user toggles through menu selections
+	LD (HL), 0
+	LD A, D				; Restore menu item number
+	JP FILL				; Go find first menu selection
+
+FILL2:	DEC E				; Found entry, and continue the search
+	JP P, FILL1			;   loop E + 1 times
+	JP SETSTR			; If found it enough times, send string
+; SETINP -- Keyboard input routine for SETUP
+;	While waiting for keyboard characters, and if we aren't allowed to
+;	send XOFF, flush DISBUF to make sure it doesn't overflow.
+;
+;	A:= Key number returned
+
+SETINP:	CALL RETDIS			; Give terminal some time during wait
+					; It may need to flush DISBUF
+	CALL GETKEY			; Wait for a key to be typed
+	JP C, SETINP
+
+	LD A,(MODEK)			; Keyboard flags
+	BIT BITNUM(MK.TICK), A		; Tick?
+	JP Z, STINP1			; If not to make noise
+	OUT (MP.TICK), A 		; Tic the ticker
+STINP1:	LD A, B				; Return key number in A
+	RET
+
+; SETSTR -- SETUP mode string output to terminal screen.
+;	HL is address of string which is terminated by a byte with bit 7 set.
+
+SETSTR:	LD A, (HL)			; Found the right string, output it
+	PUSH HL				; Get a character and send it
+	CALL SETOUT
+	POP HL
+	INC HL				; Move to next character
+	LD A, (HL)			; Check for end of screen (beginning
+	AND A, $80			;   of next string
+	JP Z, SETSTR			; Loop through string
+	RET
+
+; SETOUT -- SETUP mode output routine.
+;	Places character in A into AUXBUF and resumes terminal program
+;	which processes the character and returns to SETUP program.
+
+SETOUT:	CALL PUTAUX			; Put character in buffer
+					; Fall into RETDIS to get character
+					; processed before returning
+; RETDIS -- Return to terminal
+;	Terminal program resumes execution after its last call to RETSET
+;	Destroys A, B, C, D, E, H, L
+
+RETDIS:	LD (SETSP), SP			; Use terminals stack pointer
+	LD SP, (MAINSP)
+	RET				; Return from RETSET
+; Setup mode form to be filled out with actual values
+; Places terminal in ANSI mode (if not already there)
+; Sets nowrap
+; Sets G0 to normal character set, G1 to graphics character set.
+
+FORM:	ASCII ~<[2J~		; >
+	ASCII ~[?7l~
+	ASCII ~(B)0~
+
+; DIP switches
+
+	ASCII ~[11;56HS 402~
+	ASCII ~[12;50Hlqqqqqqqqqqqqqqqk~
+	ASCII ~[13;50Hx[13;66Hx~
+	ASCII ~[14;50Hmqqqqqqqqqqqqqqqj~
+	ASCII ~[15;51H0 1 2 3 4 5 6 7~
+
+	ASCII ~[18;56HS 401~
+	ASCII ~[19;50Hlqqqqqqqqqqqqqqqk~
+	ASCII ~[20;50Hx[20;66Hx~
+	ASCII ~[21;50Hmqqqqqqqqqqqqqqqj~
+	ASCII ~[22;51H0 1 2 3 4 5 6 7~
+	ASCII ~~
+
+; Menu Items
+;
+; Symbols are define as offsets into SETVAL array of the form SV.???
+; The ??? specifies the charactersitic
+
+	DEFINE X (A) <
+	A=ZZ
+	ZZ=ZZ+1>
+	ZZ=0
+
+	ASCII ~[1HBaud Rate~
+	X SV.BR
+	ASCII ~[2HData Bits~
+	X SV.BR
+	ASCII ~[3HParity~
+	X SV.PTY
+	ASCII ~[4HLocal Echo~
+	X SV.ECO
+	ASCII ~[5HXon/Xoff~
+	X SV.XON
+	ASCII ~[7HKey Click~
+	X SV.TIC
+	ASCII ~[8HKeyboard~
+	X SV.KID
+	ASCII ~[9HKeypad Mode~
+	X SV.KPM
+	ASCII ~[11HAutowrap~
+	X SV.WRP
+	ASCII ~[12HNew line~
+	X SV.NLIN
+	ASCII ~[13HHold Mode~
+	X SV.PAG
+	ASCII ~[14HScreen~
+	X SV.RV1
+	ASCII ~[15HFont~
+	X SV.G1
+	ASCII ~[16HBell~
+	X SV.BEL
+	ASCII ~[18HTerminal Mode~
+	X SV.ANS
+
+; Tab Stops
+
+	ASCII ~[25H~
+	ASCII ~123456789[7m0123456789[m~
+	ASCII ~0123456789[7m0123456789[m~
+	ASCII ~0123456789[7m0123456789[m~
+	ASCII ~0123456789[7m0123456789[m0~
+
+; Instructions
+
+	ASCII ~[1;31HMenu	Position:  KEY 2 & 8~
+	ASCII ~[2;31HSetting	Toggle:    ENTER~
+	ASCII 		~[3;41HExit:	   F5~
+
+	ASCII ~[5;31HTab	Position:  RETURN, TAB, KEY 4 & 6~
+	ASCII ~[6;31HSetting	Toggle:    ENTER~
+	ASCII 		~[7;41HClear all: KEY 0~
+	ASCII 		~[8;41HExit:	   KEY 8~
+
+	BYTE $80			; End text
+; VALUES is a list of all parameters for each menu item.  The table
+;   is a series of text strings, one for each selection.
+;   Each is preceded by its menu item number + $80.
+;   Strings should set the parameter (ANSI escape sequence) and update
+;   The menu on the screen.
+
+	DEFINE X (ITEM, TEXT) <
+	BYTE $80+ITEM
+	ASCII ~TEXT~>
+
+VALUES:	X 0,<[20;51Hs o o o[1;1s[1;15H110  [1;14H>; Baud rate
+	X 0,<[20;51Ho s o o[1;2s[1;15H150  [1;14H>
+	X 0,<[20;51Hs s o o[1;3s[1;15H300  [1;14H>
+	X 0,<[20;51Ho o s o[1;4s[1;15H600  [1;14H>
+	X 0,<[20;51Hs o s o[1;5s[1;15H1200 [1;14H>
+	X 0,<[20;51Ho s s o[1;6s[1;15H1800 [1;14H>
+	X 0,<[20;51Hs s s o[1;7s[1;15H2000 [1;14H>
+	X 0,<[20;51Ho o o s[1;8s[1;15H2400 [1;14H>
+	X 0,<[20;51Hs o o s[1;9s[1;15H3600 [1;14H>
+	X 0,<[20;51Ho s o s[1;10s[1;15H4800 [1;14H>
+	X 0,<[20;51Hs s o s[1;11s[1;15H7200 [1;14H>
+	X 0,<[20;51Ho o s s[1;12s[1;15H9600 [1;14H>
+	X 0,<[20;51Hs o s s[1;13s[1;15H19200[1;14H>
+
+	X 1,<[20;65Ho[3;1s[2;15H7[2;14H>; Data Bits
+	X 1,<[20;65Hs[3;2s[2;15H8[2;14H>
+
+	X 2,<[20;59Ho o o[2;1s[3;15HEven [3;14H>; Parity
+	X 2,<[20;59Hs o o[2;2s[3;15HOdd  [3;14H>
+	X 2,<[20;59Ho s o[2;3s[3;15HMark [3;14H>
+	X 2,<[20;59Hs s o[2;4s[3;15HSpace[3;14H>
+	X 2,<[20;59Ho o s[2;5s[3;15HNone [3;14H>
+
+	X 3,<[13;51Ho[12h[4;15HOff[4;14H>; Local Echo
+	X 3,<[13;51Hs[12l[4;15HOn [4;14H>
+
+	X 4,<[13;53Ho[>
+	  BYTE @76	; (right angle bracket)
+	  ASCII ~10l[5;15HDisable[5;14H~	; XON handshaking
+	X 4,<[13;53Hs[>
+	  BYTE @76	; (right angle bracket)
+	  ASCII ~10h[5;15HEnable [5;14H~
+
+	X 5,<[13;55Ho[>
+	  BYTE @76	; (right angle bracket)
+	  ASCII ~2l[7;15HOff[7;14H~		; Key click
+	X 5,<[13;55Hs[>
+	  BYTE @76	; (right angle bracket)
+	  ASCII ~2h[7;15HOn [7;14H~
+
+	X 6,<[2l[8;15HEnabled [8;14H>; Keyboard
+	X 6,<[2h[8;15HDisabled[8;14H>
+
+	X 7,<[13;57Ho>
+	  BYTE @76	; (right angle bracket)
+	  ASCII ~[~
+	  BYTE @76	; (right angle bracket)
+	  ASCII ~6l[9;15HNumeric  [9;14H~	; Keypad mode
+	X 7,<[13;57Hs>
+	  BYTE @76	; (right angle bracket)
+	  ASCII ~[~
+	  BYTE @76	; (right angle bracket)
+	  ASCII ~6h[9;15HShifted  [9;14H~
+	X 7,<[13;57Ho=[>
+	  BYTE @76	; (right angle bracket)
+	  ASCII ~6l[9;15HAlternate[9;14H~
+
+	X 8,<[13;59Ho[11;15HOff[11;14H>; Autowrap
+	X 8,<[13;59Hs[11;15HOn [11;14H>
+
+	X 9,<[13;61Ho[20l[12;15HOff[12;14H>; Newline
+	X 9,<[13;61Hs[20h[12;15HOn [12;14H>
+
+	X 10,<[13;15HOff      [13;14H>;	Hold mode
+	  ASCII ~[~
+	  BYTE @76	; (right angle bracket)
+	  ASCII ~3;4l~
+	X 10,<[13;15HNo Scroll[13;14H>
+	  ASCII ~[~
+	  BYTE @76	; (right angle bracket)
+	  ASCII ~3l[~
+	  BYTE @76
+	  ASCII ~4h~
+	X 10,<[13;15HHold Page[13;14H>
+	  ASCII ~[~
+	  BYTE @76	; (right angle bracket)
+	  ASCII ~4l[~
+	  BYTE @76
+	  ASCII ~3h~
+	X 10,<[13;15HPage held[13;14H>
+	  ASCII ~[~
+	  BYTE @76	; (right angle bracket)
+	  ASCII ~3;4h~
+
+	X 11,<[?5l[14;15HNormal [14;14H>; Screen
+ 	X 11,<[?5h[14;15HReverse[14;14H>
+
+	X 12,<[15;15HAlpha   [15;14H>;	Font
+	X 12,<[15;15HGraphics[15;14H>
+
+	X 13,<[13;63Ho[>
+	BYTE @76	; (right angle bracket)
+	ASCII ~11l[16;15HOff[16;14H~	; Bell
+	X 13,<[13;63Hs[>
+	BYTE @76	; (right angle bracket)
+	ASCII ~11h[16;15HOn [16;14H~
+
+	X 14,<[13;65Ho[18;15HVT52       [18;14H>; Terminal mode
+	X 14,<[13;65Hs[18;15HANSI[18;14H>
+	X 14,<[13;65H?[18;15HMonitor ASCII[18;14H>
+	X 14,<[13;65H?[18;15HMonitor HEX  [18;14H>
+	VALUEL = .- VALUES		; Characters in VALUE
+	BYTE $80			; End last entry
+	SUBTTL DISCHR - Display character
+
+; DISCHR -- Display a character with its attributes
+;	    Cursor is advanced
+;
+; Entry:	A = character to put at cursor location
+;		^X and ^Z displayed as error character, otherwise, character
+;		must be in range @40-@176.
+;
+; References:	LINE, COLUMN, G0CHAR, G1CHAR, flags
+;
+; Calls:	CNVRT, DONEL
+;
+;		Display in reverse video if MD.REV .xor. MD.RV1 is .true.
+;		Uses current character set (G0CHAR or G1CHAR)
+;
+;		Cursor is advanced after displaying character.
+;
+;		Wrap is implemented as follows.  When a character is displayed
+;		in last column (80), the cursor is not advanced, rather flag
+;		MI.WRP is set to indicate cursor is a column behind.
+;		This flag should be cleared anytime cursor is moved.
+;		DISCHR then wraps before displaying a character if MI.WRP
+;		and MD.WRP are set and column is 80.
+
+DISCHR:	CP A, 32		; Control character (^X or ^Z can get here)
+	JP NC, DSCHR8		; If so,
+	LD A, @11		; Display error character instead
+DSCHR8:
+	LD E, A			; E:== character to display
+	LD A, (MODED)		; Get display mode byte
+	LD D, A			; Leave MODED in D
+
+; Wrap if already past column 80 and wrap is enabled
+
+	LD A, (COLUMN)		; If presently in column 80
+	CP A, WIDTH-1		; COLUMN numbers begin at 0
+	JP NZ, DSCHR3
+	LD A, (MODEI)		; If delayed wrap flag set (MI.WRP)
+	BIT BITNUM(MI.WRP), A
+	JP Z, DSCHR3
+	BIT BITNUM(MD.WRP), D	; If wrap enabled (MD.WRP)
+	JP Z, DSCHR3
+	PUSH DE			; Save flags & character
+	CALL DONEL		; Wrap needed, do so
+	POP DE
+DSCHR3:	LD HL, MODEI		; Wrap not needed now, clear flag
+	RES BITNUM(MI.WRP), (HL)
+
+; Graphics characters
+
+	LD A, (G0CHAR)		; Assume G0 character set
+	BIT BITNUM(MD.G1), D	; Want G1 instead?
+	JP Z, DSCHR1
+	LD A, (G1CHAR)		; Yes, Set to G1 character set
+DSCHR1:
+	CP A, 'B'		; Is it graphics or normal character set
+	JP Z, DSCHR9		; Jump if is normal character set
+	LD A, E			; A:== character to display
+	CP A, 137Q		; See if character is in graphics range
+	JP C, DSCHR9		; If it isn't, display as normal character
+
+	AND A, %00011111	; Make character into a graphics character
+	LD C, A			; Calculate index into conversion table
+	LD B, 0			; BC:==VT100 code (Least significant 5 bits)
+	LD HL, GRACNV		; HL:==Table address
+	ADD HL, BC		; HL:==address of our code
+	LD E, (HL)		; Put character in E
+
+; Reverse Video
+
+DSCHR9:	LD A, D			; Flags in A
+	BIT BITNUM(MD.RV1), A	; Reverse whole screen?
+	JP Z, DSCHR4
+	XOR A, MD.REV		; Yes, reverse reverse bit
+DSCHR4:	BIT BITNUM(MD.REV), A	; Want reverse video?
+	JP Z, DSCHR5
+	SET 7, E		; Yes, set reverse video bit in RAM
+DSCHR5:
+
+; Insert character mode
+
+	BIT BITNUM(MD.INS), D	; If Insert character mode,
+	JP Z, DSCHR6
+
+	PUSH DE			; Save flags & character
+	LD A, (LINE)		; then shift rest of line to right
+	LD B, A			; HL:= address of last column of line - 1
+	LD C, WIDTH-2		;    = source for move
+	CALL CNVRT
+	LD D, H			; DE:= address of last column of line
+	LD E, L			;    = destination for move
+	INC DE
+
+	LD A, (COLUMN)		; BC:= Number of characters to copy
+	NEG; A			;    = WIDTH-1 - COLUMN
+	ADD A, WIDTH-1
+	JP Z, DSCHRA		; If in column 79, do nothing
+	LD C, A
+	LD B, 0
+
+	LDDR			; Copy characters
+DSCHRA:	POP DE
+DSCHR6:
+
+; Store character in display RAM
+
+	LD A, (LINE)		; Get coordinates of cursor
+	LD B, A			; B:== line
+	LD A, (COLUMN)
+	LD C, A			; C:== column
+	CALL CNVRT		; HL:== position of cursor in memory
+
+	LD (HL), E		; Store character
+
+; Advance cursor
+
+	LD A, C			; A:== COLUMN
+	INC A
+	CP A, WIDTH		; Have we reached last column
+	JP NZ, DSCHR7		; Jump if we haven't reached last column
+	LD HL, MODEI		; In last column, don't advance cursor,
+	SET BITNUM(MI.WRP), (HL); But do flag cursor 1 column behind
+	RET
+
+DSCHR7:	LD (COLUMN), A		; COLUMN:== C
+	RET
+; Graphics character set conversion
+; Indexed by least significant 5 bits of VT-100 graphics character
+; Gives index into our character generator
+
+GRACNV:	BYTE 177Q	; Diamond		140
+	BYTE 11Q	; Checkerboard
+	BYTE 10Q	; Horizontal Tab
+	BYTE 15Q	; Form Feed
+	BYTE 30Q	; Carriage return
+	BYTE 12Q	; Line feed
+	BYTE 13Q	; Degree symbol
+	BYTE  7Q	; +-
+	BYTE 30Q	; New line		150
+	BYTE 15Q	; Vertical Tab
+	BYTE  4Q	; Lower right
+	BYTE  3Q	; Upper right
+	BYTE  6Q	; Upper left
+	BYTE  5Q	; Lower left
+	BYTE  2Q	; Crossed lines
+	BYTE 32Q	; Scan 1
+	BYTE  1Q	; Scan 3		160
+	BYTE  1Q	; Scan 5
+	BYTE  1Q	; Scan 7
+	BYTE 33Q	; Scan 9
+	BYTE 26Q	; Left T
+	BYTE 24Q	; Right T
+	BYTE 25Q	; Bottom T
+	BYTE 23Q	; Top T
+	BYTE 00Q	; Vertical Bar		170
+	BYTE 16Q	; .LE.
+	BYTE 17Q	; .GE.
+	BYTE 27Q	; Pi
+	BYTE 20Q	; Not equal
+	BYTE 36Q	; pound sign
+	BYTE 177Q	; Dot
+	BYTE 40Q	; Blank
+	SUBTTL NXTPRT - return next character
+
+; NXTPRT -- Return next character, other then control characters.
+;	Returns printing characters (@40 - @176), ESCAPE, ^X, ^Z
+;	Special control characters are processed
+;
+; Uses:	A, B, C, D, E, H, L
+
+NXTPRT:	CALL NXTCHR		; Get a character from display buffer
+NXTPR1:	AND A, ~$80		; Clear parity bit
+	CP A, RUBOUT		; Ignore rubouts
+	JP Z, NXTPRT
+
+	CP A, 32		; Check for a control character
+	RET NC			; Return if not a control character
+	CP A, ESC		; Give him escape too
+	RET Z
+	CP A, CTLX
+	RET Z
+	CP A, CTLZ
+	RET Z
+	LD HL, CTLTAB		; Look for special control characters
+	LD BC, CTLLEN
+	CALL SCHAR		; And dispatch to routine to handle characters
+	JP NXTPRT
+
+	DEFINE X (char, addr)
+<	BYTE char
+	WORD addr>
+
+; Control characters
+
+CTLTAB:	X LF, DOLF		; Line feed
+	X VT, DOVT		; Vertical tab
+	X FF, DOFF		; Form feed
+	X CR, DOCR		; Carriage return
+	X HT, DOHT		; Tab
+	X BS, SCRSLT		; Backspace
+	X BELL, DOBELL		; Bell
+	X SO, SETG1		; Set G1 character set
+	X SI, SETG0		; Set G0 character set
+	X ENQ, SNDENQ		; Who am I?
+	X 0, CPOPJ		; Ignore everything else
+
+	CTLLEN=<.-CTLTAB>/3	; Length of control character table
+
+	SUBTTL Action Routines -- Indexing
+
+; DOLF  -- Line feed
+;	  If MI.NLIN clear, do a line feed
+;	  If MI.NLIN set, do a carriage return - line feed
+;
+; DONEL -- New line
+;
+; DOVT  -- Vertical Tab (Line feed regardless of MI.NLIN setting)
+
+DOLF:	LD A, (MODEI)		; Get interpretation of line feed
+	BIT BITNUM(MI.NLIN), A
+	JR Z, DOVT		; If zero, do a line feed
+
+DONEL:	CALL DOCR		; Go to next line
+DOVT:	LD A, 1			; How far to move
+	JP DOFIDX
+
+
+; DOFIDX -- Forward index (line feed)
+;
+; Entry:	A = Number of line to move down the screen
+;			Scrolls at the bottom of the screen (SCRMAX)
+;
+; References:	SCRMAX, SCRMIN, LINE
+;
+; Calls:	SCROLL
+;
+; Uses:		A, B, C, H, L
+
+DOFIDX:	LD HL, MODEI		; Clear wrap flag after current column changed
+	RES BITNUM(MI.WRP),(HL)	; DEC does this on line feed
+
+	LD B, A			; B:== Number of lines to move
+	LD HL, LINE
+	LD A, (HL)		; Check to see if below SCRMAX
+	LD HL, SCRMAX
+	CP A, (HL)
+	JP Z, DFIDX2		; Jump if not below window
+	JP C, DFIDX2
+	LD A, B
+	JP DOCUD
+
+DFIDX2:	ADD A, B		; A :== Number of lines to move + LINE
+	CP A, (HL)		; Check for scrolling needed
+	JP Z, DFIDX1		; Jump if it is less than or equal to SCRMAX
+	JP C, DFIDX1		; Otherwise, need to scroll
+
+	LD C, (HL)		; Set up scrolling window for SCROLL
+	LD HL, SCRMIN		; With SCRMAX and SCRMIN
+	LD B, (HL)
+	SUB A, C		; A:== Number of lines to move + LINE - SCRMAX
+	CALL SCROLL		; Scroll A lines
+	LD A, (SCRMAX)		; Line:== SCRMAX (bottom of scroll window)
+
+DFIDX1:	LD (LINE), A		; Line:== number of lines to move + LINE
+	RET
+; Reverse line feed
+
+SREVLF:	LD A, 1			; Do a reverse index
+	JP DORIDX
+
+; DORIDX -- Reverse index (Reverse line feed)
+;
+; Entry:	A = Number of line to move up the screen
+;			Scrolls at the top of the screen (SCRMIN)
+;
+; References:	SCRMAX, SCRMIN, LINE
+;
+; Calls:	SCROLL
+;
+; Uses:		A, B, C, D, H, L
+
+DORIDX:	LD B, A
+	LD A, (LINE)
+	LD HL, SCRMIN
+	CP A, (HL)
+	JP NC, DRIDX2
+	LD A, B
+	JP DOCUU
+DRIDX2:
+	SUB A, B		; A:== LINE - number of lines to move
+	CP A, (HL)
+	JP P, DRIDX1		; Jump if A .GE. SCRMIN
+
+DRIDX0:	SUB A, (HL)		; A:== new line - SCRMIN (negative number)
+	LD B, (HL)		; Set up scrolling window for SCROLL
+	LD HL, SCRMAX
+	LD C, (HL)
+	CALL SCROLL		; Scroll |A| lines
+	LD A, (SCRMIN)		; Line:== SCRMIN (Top of scroll window)
+
+DRIDX1:	LD (LINE), A		; Line:== number of lines to move - LINE
+	RET
+	SUBTTL Action Routines -- Cursor control
+
+; Move cursor up 1
+
+SCRSUP:	LD A, 1			; Move cursor up 1 line
+	JP DOCUU
+
+; Move cursor down 1
+
+SCRSDN:	LD A, 1			; Move cursor down 1 line
+	JP DOCUD
+
+; Move cursor right 1
+
+SCRSRT:	LD A, 1			; Move cursor right 1 line
+	JP DOCUF
+
+; Move cursor left 1
+
+SCRSLT:	LD A, 1			; Move cursor left 1 line
+	JP DOCUB
+
+; Move cursor to left margin (carriage return)
+
+DOCR:	CLRA			; Set column number to zero
+	LD (COLUMN), A
+
+	LD HL, MODEI		; Clear wrap flag after current column changed
+	RES BITNUM(MI.WRP), (HL)
+
+	RET
+
+; Move cursor home
+
+SCRHOM:	LD B, 0			; Go to line 0, column 0
+	LD C, 0
+	JP DOCUP		; Cursor positioning routine
+; DOCUD -- Cursor down
+;
+; Entry:	A = how far to move
+;		Cursor stops at lower margin or bottom of screen (SCRMAX)
+;
+; References:	LINE, SCRMAX
+;
+; Uses:		A, B, H, L
+;
+
+DOCUD:	LD B, A			; B:== how far to move
+	LD A, (LINE)		; A:== current line
+	LD HL, SCRMAX
+	CP (HL) 		; If below bottom of scrolling window
+	JP Z, DOCUD2		; If at bottom of scroll window, do nothing
+	JP C, DOCUD3		; Jump if within scrolling window
+	ADD A, B		;   A:== line to end up on
+	CP A, HEIGHT		;   Jump if not past end of screen
+	JP C, DOCUD1
+	LD A, HEIGHT-1		;   Set cursor to end of screen
+	JP DOCUD1		;   store in line
+
+DOCUD3:	ADD A, B		;   A:== how far to move + LINE
+	CP A, (HL)		;   Limit cursor to bottom of window
+	JP C, DOCUD1
+	LD A, (HL)		;   New line was .ge. SCRMAX
+
+DOCUD1:	LD (LINE), A		; Store new cursor position
+DOCUD2:	RET
+
+; DOCUU -- Cursor up
+;
+; Entry:	A = how far to move
+;		Cursor stops at upper margin (SCRMIN)
+;
+; References:	LINE, SCRMIN
+;
+; Uses:		A, B, H, L
+;
+
+DOCUU:	LD B, A			; B:== how far to move
+	LD A, (LINE)		; A:== current line
+	LD HL, SCRMIN
+	CP (HL) 		; If above top of scrolling window
+	JP NC, DOCUU3		; Jump if within scrolling window
+	SUB A, B		;   A:== line to end up on
+	JP NC, DOCUU1		;   Jump if still on screen
+	CLRA			;   Set cursor to top of screen
+	JP DOCUU1		;   Store in line
+
+DOCUU3:	SUB A, B		;   A:== how far to move + LINE
+	CP A, (HL)		;   Limit cursor to top of window
+	JP P, DOCUU1
+	LD A, (HL)		;   New line was .le. SCRMIN
+
+DOCUU1:	LD (LINE), A		; Store new cursor position
+DOCUU2:	RET
+
+; DOCUF -- Cursor forwards
+;
+; Entry:	A= how far to move
+;		Cursor stops at right margin (column 80)
+; References:	COLUMN
+;
+; Uses:		A, B
+;
+
+DOCUF:	LD HL, COLUMN		; Calculate new column
+	ADD A, (HL)		;  = COLUMN + how far to move
+	CP A, WIDTH		; Too far?
+	JP C, DOCUF1		; Jump if cursor didn't move past column 80
+	LD A, WIDTH-1		; Stop at column 80
+DOCUF1:	LD (COLUMN), A
+	RET
+
+; DOCUB -- Cursor backwards
+;
+; Entry:	A= how far to move
+;		Cursor stops at left margin (column 1)
+; References:	COLUMN
+;
+; Uses:		A, B
+;
+
+DOCUB: 	LD B, A			; B:== distance to move
+	LD A, (COLUMN)		; A:== current column number
+	SUB A, B		; A:== A - B
+	JP NC, DOCUB1		; If went to left of first column,
+	CLRA			; Stop at column 0 (clear A)
+DOCUB1:	LD (COLUMN), A
+
+	LD HL, MODEI		; Clear wrap flag after current column changed
+	RES BITNUM(MI.WRP), (HL)
+
+	RET
+; DOCUP -- Set cursor position
+;
+; Entry:	B = new line number (0 is first)
+;		C = new column number (0 is first)
+;
+; References:	LINE, COLUMN, SCRMIN, SCRMAX
+;
+;		Line number is absolute (MI.ORG=0) or
+;		relative to scrolling margin (MI.ORG=1).
+;		If relative, can not be positioned outside margins.
+;
+; Uses:		A, H, L
+;
+
+DOCUP:	LD HL, MODEI		; Clear wrap flag after current column changed
+	RES BITNUM(MI.WRP), (HL)
+
+	LD A, C
+	CP A, WIDTH		; Within valid range?
+	JP C, DOCUP1		; If too high,
+	LD A, WIDTH-1		; Then stop at rightmost column
+DOCUP1:	LD (COLUMN), A
+
+	LD A, (MODEI)		; See if line number is rel or abs.
+	BIT BITNUM(MI.ORG), A
+	JP NZ, DOCUP3		; Jump if relative
+
+; Origin is upper left of screen
+
+	LD A, B
+	CP A, HEIGHT		; Within valid range?
+	JP C, DOCUP2		; If too high,
+	LD A, HEIGHT-1		; Then stop at bottom
+DOCUP2:	LD (LINE), A		; LINE:== B
+	RET
+
+; Origin is relative to scrolling window
+
+DOCUP3:	LD A, (SCRMIN)		; Calculate absolute line number
+	ADD A, B		; A:== SCRMIN + relative NEW LINE
+	LD HL, SCRMAX
+	CP A, (HL)		; Within range?
+	JP C, DOCUP4		; If out of limits,
+	LD A, (HL)		; Stop at bottom of window
+DOCUP4:	LD (LINE), A		; LINE:== SCRMIN + NEW LINE
+	RET
+; DOHT -- Tab to next tab stop
+;	  Always advances at least 1 column (except at end of line)
+;	  If there are no more stops before end of line, go to column 80
+;
+; References:	COLUMN, TABSTP
+;
+; Calls:	TABLOC
+;
+; Uses:		A, B, H, L
+;
+
+DOHT:	LD A, (COLUMN)		; Search for tab stop at COLUMN + 1
+	INC A
+	CALL TABLOC		; Get mask for first column to check
+	LD B, A			; B:== mask
+DOHT1:	LD A, (COLUMN)		; Increment column count
+	CP A, WIDTH-1		; Check for end of screen
+	RET Z			; Ran into edge of screen (ouch!)
+	INC A
+	LD (COLUMN), A
+	LD A, B
+	AND A, (HL)		; Check for a tab stop
+	RET NZ			; Return if tab stop
+	RLC B			; Move to next tab stop
+	JP NC, DOHT1.5		; If done with byte
+	INC HL			;    move to next byte
+DOHT1.5:JP DOHT1		; Check another column
+
+
+; CLRSTP -- Clear a tab stop
+;
+; Entry:	A = Column of stop to be cleared
+;
+; References:	TABSTP
+;
+; Calls:	TABLOC
+;
+; Uses:
+;
+
+CLRSTP:	CALL TABLOC		; HL:== Address of tab stop byte
+	CPL; A			; A:== complement of mask
+	AND (HL)		; Set tab stop to zero
+	LD (HL), A		; Restore tab stop byte
+	RET
+
+
+; SETSTP -- Set a tab stop
+;
+; Entry:	A = Column of stop to be set
+;
+; References:	TABSTP
+;
+; Calls:	TABLOC
+;
+; Uses:
+;
+
+SETSTP:	CALL TABLOC		; HL:== Address of tab stop byte
+	OR (HL) 		; Set tab stop to one
+	LD (HL), A		; Restore tab stop byte
+	RET
+
+
+; INISTP -- Clear all tab stops
+;
+; References:	TABSTP
+;
+; Uses:		A, B, HL
+;
+
+INISTP:	LD HL, TABSTP		; HL:== TABSTP
+	LD B, 10		; Clear ten bytes (10*8 columns)
+	CLRA
+INSTP1:	LD (HL), 0		; Clear byte
+	INC HL			; Move to next byte
+	DJNZ INSTP1		; continue till done with 10 bytes
+	RET
+
+
+; TABLOC -- Locate a tab stop
+;
+; Entry:	A = Column of stop to locate
+;
+; Exit:		HL = address of byte containing tab stop bit (in TABSTP table)
+;		A  = mask of bit for tab stop
+;
+; Uses:		A, B, C, H, L
+;
+
+TABLOC:	PUSH AF
+	SRL A			; A = A / 8
+	SRL A
+	SRL A
+	LD C, A			; C:= A / 8
+	LD B, 0
+	LD HL, TABSTP
+	ADD HL, BC		; HL:= HL + A / 8
+	POP AF			; A:== column of stop to locate
+	AND %00000111		; Column number modulo 8
+	LD B, A
+	LD A, %00000001
+	RET Z			; If loop count is 0, skip loop
+TABLC1:	SLA A			; Move mask over
+	DJNZ TABLC1		; Set bit # (column mod 8)
+	RET
+	SUBTTL Action Routines -- Delete Characters
+
+; DODCH -- Delete characters
+;
+; Entry:	A = Number of characters to delete
+;
+; References:	LINE, COLUMN	Beginning of characters to delete
+;		MD.RV1
+;
+; Uses: A, B, C, D, E, H, L
+
+DODCH:	LD (DELCNT), A		; DELCNT:= number of characters to delete
+
+	LD A, (COLUMN)		; Calculate destination address for copy
+	LD C, A			; (cursor position)
+	LD A, (LINE)
+	LD B, A
+	CALL CNVRT
+	LD D, H			; DE:= destination address
+	LD E, L
+
+	LD A, (DELCNT)		; Calculate source address for copy
+	ADD A, C		; (cursor position + delete count)
+	JP C, SERSEL		; If beyond end of line, same as erase
+	CP A, WIDTH		;   to end of line
+	JP NC, SERSEL
+	LD C, A			; Source column
+	CALL CNVRT		; HL:= source address
+
+	LD A, C
+	NEG; A			; Number of bytes to copy
+	ADD A, WIDTH		;   = WIDTH - source column
+	LD B, 0			; Put in BC
+	LD C, A
+
+	LDIR			; Copy to do the delete
+
+	LD A, (DELCNT)		; C:= Columns to clear after copy
+	LD C, A
+
+	LD A, (MODED)		; A:= fill character
+	BIT BITNUM(MD.RV1), A	; Blank or reverse video blank
+	JP Z, DODCH1
+	LD A, ' '+$80
+	JP DODCH2
+DODCH1:	LD A, ' '
+DODCH2:
+
+DODCH3:	DEC C			; Need to clear any more columns?
+	JP M, DODCH4		; Exit loop if not
+	LD (DE), A		; Clear a space
+	INC DE			; On to next
+	JP DODCH3
+DODCH4:
+	RET
+	SUBTTL Action Routines -- Erasure
+
+; Erase to end of screen
+
+SERSES:	CLRA			; Set parameter to erase to end of screen
+	JP SCRCLR
+
+; Erase to end of line
+
+SERSEL:	CLRA			; Set parameter to erase to end of line
+	JP LINCLR
+
+; DOFF -- Form Feed.  Erase page and go to home position.
+;	If no-scroll or page-hold mode, wait for scroll key
+
+DOFF:	LD HL, MODEJ		; If (Hold on form feed) then
+	BIT BITNUM(MJ.PAG), (HL)
+	JP Z, DOFF1
+	SET BITNUM(MJ.NSC), (HL) ;  Set no-scroll bit so we wait for scroll key
+DOFF1:
+	CALL SWAIT		; Wait for scroll key if needed
+;;;;;	JP DOESCE		; Erase page
+
+; DOESCE -- Erase page and go to home position
+
+DOESCE:	LD B, 0			; Go to home position
+	LD C, 0
+	CALL DOCUP
+	LD A, 2			; Erase whole screen
+	JP SCRCLR
+; SCRCLR -- Erase a selected portion of screen
+;
+; Entry:	A = 0 - erase from cursor position to end of screen
+;		  = 1 - erase from beginning of screen to cursor
+;		  = 2 - erase whole screen
+;
+; References:	LINE, COLUMN, HOME
+;
+; Calls:	BLANK, LINCLR
+;
+; Uses:		A, B, C, H, L
+;
+
+SCRCLR:	CP 0
+	JP Z, SCLR1		; Jump to erase from cursor to end of screen
+	CP 1
+	JP Z, SCLR2		; Jump to erase beginning to cursor
+
+	LD HL, (HOME)		; Erase entire screen
+	LD D, HEIGHT		; D:== number of lines to blank
+	CALL BLANK		; Blank screen
+	RET
+
+SCLR1:	CLRA			; Erase to end of screen
+	CALL LINCLR		; Blank rest of current line
+	LD A, (LINE)
+	CP A, HEIGHT-1		; If we are at bottom already then we are done
+	RET Z
+	LD D, A			; D:== current line number
+	INC A
+	LD B, A			; B:== first row to blank
+	LD A, HEIGHT-1
+	SUB D			; A:== 24 - current line number
+	LD D, A			; D:== number of lines to blank
+	LD C, 0
+	CALL CNVRT		; HL:== beginning of area to clear
+	CALL BLANK		; Blank D lines
+	RET
+
+SCLR2:	LD A, 1			; Erase to beginning of screen
+	CALL LINCLR		; Blank to beginning of line
+	LD A, (LINE)
+	LD D, A			; D:== number of lines to blank
+	LD A, (HOME)
+	LD L, A
+	LD A, (HOME+1)		; HL:== beginning of screen
+	LD H, A
+	CALL BLANK		; Blank D lines beginning at HL
+	RET
+; LINCLR -- Erase selected portion of line
+;
+; Entry:	A: 0 - erase from cursor position to end of line
+;		   1 - erase from beginning of line to cursor
+;		   2 - erase whole line
+;
+; References:	LINE, COLUMN, video RAM
+;
+; Calls:	BLANK
+;
+; Uses:		A, B, C, H, L
+
+
+LINCLR:	CP 2
+	JP Z, LNCLR4		; Jump if to erase whole line
+	CP 1
+	JP Z, LNCLR2		; Jump if to erase from start of line to cursor
+	LD A, (COLUMN)
+	LD C, A			; Erase from cursor to end of line
+	LD A, (LINE)
+	LD B, A
+	CALL CNVRT		; HL:== location of cursor
+	LD A, WIDTH
+	SUB C			; B:== 80 - COLUMN
+	LD B, A
+
+	LD C, ' '		; C:== Fill character
+	LD A, (MODED)		; Allow reverse video
+	BIT BITNUM(MD.RV1), A
+	JP Z, LNCLR1
+	LD C, ' '+$80
+LNCLR1:	LD (HL), C
+	INC HL			; Blank B bytes from cursor position forward
+	DJNZ LNCLR1
+	RET
+
+LNCLR2:	LD A, (COLUMN)
+	LD C, A			; Erase from cursor to end of line
+	LD A, (LINE)
+	LD B, A
+	CALL CNVRT		; HL:== location of cursor
+	INC C			; Erase from cursor to beginning of line
+	LD B, C			; B:== COLUMN + 1
+
+	LD C, ' '		; C:== Fill character
+	LD A, (MODED)		; Allow reverse video
+	BIT BITNUM(MD.RV1), A
+	JP Z, LNCLR3
+	LD C, ' '+$80
+LNCLR3:	LD (HL), C
+	DEC HL			; Blank B bytes from cursor position backward
+	DJNZ LNCLR3
+	RET
+
+LNCLR4:	LD C, 0			; Erase from cursor to end of line
+	LD A, (LINE)
+	LD B, A
+	CALL CNVRT		; HL:== location of cursor
+	LD D, 1			;   beginning of line
+	CALL BLANK		; Blank one line
+	RET
+	SUBTTL Action Routines -- answerback to host
+
+; Identify
+
+SIDENT:	LD HL, SIDM		; Send canned message
+	LD B, SIDL
+	JP SNDMSG
+
+SIDM:	ASCII ~/Z~
+	SIDL=.-SIDM
+
+; Identify ROM in terminal
+; A double ^E is required
+; This routine must be called from NXTPRT (We sometimes POP of stack & jump)
+
+SNDENQ:	CALL NXTCHR		; Get a character from display buffer
+	AND A, ~$80		; Clear parity bit
+	CP A, ENQ		; Another ^E?
+	JP NZ, OOPS		; If not, klude our way back
+	LD HL, MSGENQ		; Location of message
+	LD B, LENENQ		; Length of message
+	JP SNDMSG
+
+OOPS:	POP BC			; Backup on stack into NXTPRT
+	JP NXTPR1		; BACK to NXTPRT with char just read
+
+; SNDMSG -- Send a message to host
+;
+;	HL  Address of message to output
+;	B   Length of message
+;
+;	If buffer fills, wait here till all of message can be put in
+
+SNDMSG:
+SMSGLP:	LD A, (HL)		; Get a character
+SMSG1:	EX DE, HL		; Save HL
+	CALL PUTXMT		; Send to host
+	EX DE, HL
+	JP C, SMSG1		; If buffer full, keep trying tell get it
+	INC HL			; Advance to next character
+	DJNZ SMSGLP		; Loop thru message
+	RET
+	SUBTTL Action Routines -- mode setting
+
+; Enter alternate keypad mode
+
+SETALT:	LD HL, MODEK		; Set alternate keypad bit in MODEK
+	SET BITNUM(MK.KPA), (HL)
+	RET
+
+; Exit alternate keypad mode
+
+SETNUM:	LD HL, MODEK		; Clear alternate keypad bit in MODEK
+	RES BITNUM(MK.KPA), (HL)
+	RET
+
+; VT-52 Select special character set
+
+SETG1:	LD HL, MODED		; Set G1 char set
+	SET BITNUM(MD.G1), (HL)
+	RET
+
+; VT-52 Select ASCII
+
+SETG0:	LD HL, MODED		; Set G0 char set
+	RES BITNUM(MD.G1), (HL)
+	RET
+
+; Set normal video
+
+SNORMV:	LD HL, MODED		; Clear reverse video flag
+	RES BITNUM(MD.REV), (HL)
+	RET
+
+; Set reverse video
+
+SREVV:	LD HL, MODED		; Set reverse video flag
+	SET BITNUM(MD.REV), (HL)
+	RET
+
+CPOPJ:	RET
+	SUBTTL	Action Routines -- other functions
+
+; DOBELL -- Ding the terminal bell
+;
+; Entry -- None
+;
+; References -- None
+;
+; Uses -- A
+;
+
+DOBELL:	LD A, (MODEJ)			; Does he really want a bell
+	BIT BITNUM(MJ.BEL), A
+	RET Z
+	OUT (MP.BELL), A		; Any output to bell will make noise
+	RET
+	SUBTTL Initialize UART
+
+; IUART -- INITIALIZE UART
+;
+; ENTRY:	NONE
+;
+; EXIT:		NONE
+;
+; REFERENCES:	MODES
+;
+; USES:		A, B, C, H, L
+;
+; Special note -- interrupts must be disabled, can't use UART data registers
+;		  while baud rate is being set.
+
+
+; BRTAB - BAUD RATE DIVISOR TABLE
+;	DIVISORS STORED LSB FIRST
+
+	BRTABL=13*2		; number of bytes in table
+	IFN <.&$FF00> - <<.+BRTABL-1>&$FF00>,<
+	LOC <.&$FF00>+$100>	; Force table to be on one page
+
+BRTAB:
+BR110:	DB 209,6
+BR150:	DB 0,5
+BR300:	DB 123,2
+BR600:	DB 64,1
+BR1200:	DB 160,0
+BR1800:	DB 107,0
+BR2000:	DB 96,0
+BR2400:	DB 80,0
+BR3600:	DB 53,0
+BR4800:	DB 40,0
+BR7200:	DB 27,0
+BR9600:	DB 20,0
+BR192K:	DB 10,0
+	IFN <.-BRTABL-BRTAB>,<PRINTX You bozo blew it on BRTABL>
+	IFN <<.-1>/256-BRTAB/256>,<PRINTX Baud rate table not within page.>
+
+; Parity bit mask table
+
+PTYTBL:	DB AB.PEN+AB.EPS	; 0 = Parity enabled and even parity
+	DB AB.PEN		; 1 = Parity enabled and odd parity
+	DB AB.PEN+AB.SP		; 2 = Parity enabled and mark parity
+	DB AB.PEN+AB.EPS+AB.SP	; 3 = Parity enabled and space parity
+	DB 0			; 4 = Parity disabled
+	IFN <./256-PTYTBL/256>,<PRINTX Parity table not within page.>
+IUART:	LD A, AB.DLAB		; SET DIVISOR LATCH ACCESS BIT
+	OUT (AP.LCR), A		;  SO WE CAN SET BAUD RATE
+
+; SET BAUD RATE DIVISORS TO DESIRED BAUD RATE
+
+	LD A, (MODES)		; GET BAUD RATE
+	LD C, A			; MASK FOR BAUD RATE SWITCHES
+	AND A, P1.BR
+	JR Z, IUART1		; IF SWITCHES ARE ZERO, KEEP 110 BAUD
+
+	DEC A			; SWITCHES = SWITCHES - 1
+				; GET DATA TO SEND TO UARTS TO INIT
+				;  TO BAUD RATE SPECIFIED BY SWITCHES
+IUART1:	LD B, A
+	RLCA			; SWITCHES*2= TABLE VECTOR
+	LD HL, BRTAB		; POINT TO BAUD RATE DIVISOR TABLE
+	ADD A, L		; ADD VECTOR
+	LD L, A
+	LD A, (HL)		; GET DIVISOR LSB TO OUTPUT TO UART
+	OUT (AP.DLL), A
+	INC HL
+	LD A, (HL)		; GET DIVISOR MSB TO OUTPUT TO UART
+	OUT (AP.DLM), A
+
+; SET WORD CONFIGURATION
+
+	CLRA			; CHECK FOR 110 BAUD
+	OR A, B			; SET ONE STOP BIT IF NOT 110 BAUD
+	LD B, 0
+	JR NZ, IUART2		; IF (B) NOT 110 BAUD
+
+	LD B, AB.2SB		; ELSE SET TWO STOP BITS IN B
+IUART2:	LD A, C			; GET PARITY CONFIGURATION
+	AND A, P1.PTY
+	RRA
+	RRA
+	RRA
+	RRA
+	CP A, 5
+	JP C, IUART3
+	LD A, 4			; Force no parity for bogus value
+
+IUART3:	LD HL, PTYTBL		; Look up bit mask in table.
+	ADD A, L
+	LD L, A
+	LD A, (HL)
+
+	OR A, B			; ADD NUMBER OF STOP BITS
+	LD B, A
+	BIT BITNUM(P1.78), C	; CHECK DESIRED NUMBER OF DATA BITS
+	LD A, AB.7BW
+	JR Z, IUART4
+	LD A, AB.8BW
+IUART4:	OR A, B			; ADD TO STOP BITS AND PARITY SELECT/TYPE
+	OUT (AP.LCR), A		; SEND WORD TYPE TO LINE CONTROL REGISTER
+
+	LD A, AB.ERDA		; ENABLE RECEIVED DATA AVAILABLE INTERRUPTS
+	OUT (AP.IER), A
+				; AP.MCR SETUP IN NMI
+	RET
+	SUBTTL Initialize CRT Controller
+
+;	ICRT - Initialize 6845 CRT Controller
+;
+;	ICRT sets the CRT controller for an 80 column, 24 line
+;	display.  The display home address and the cuser address
+;	are  stored at VRAM
+;
+;
+;	Entry	None
+;
+;	Exit	None
+;
+;	Uses	A, B, C, H, L
+
+ICRT:	IN A, (MP.PU2)		; Get configuration switch info
+	LD HL, VPAR60		; (H,L) = 60 Hertz video parameters
+	LD B, VP60L		; Number of Registers to intialize in CRTC
+	LD C, 0			; Start with register zero
+ICRT1:	LD A, C			; Get register address
+	OUT (VP.AR), A		; Set address register in CRTC (and clr NMI)
+	LD A, (HL)		; Get data for CRTC register
+	OUT (VP.RGO+VB.NMI), A	; Output to register (and enable NMI)
+	INC C			; Point to next register
+	INC HL			; Point to next register's data
+	DJNZ ICRT1		; If not done with all registers
+	RET
+
+;	VPAR60 - Parameters for intializing 6845 CRTC registers, used by ICRT
+
+VPAR60:	DB 96 		; R0 - displayed plus non-displayed characters minus one
+	DB WIDTH 	; R1 - Number of displayed characters per line
+
+; Bjj 8/12/86,	might want to make this 84 into 85 for some H19's which
+;		truncate rightmost column.
+
+	DB 84 		; R2 - Horizontal sync position
+	DB 8  		; R3 - Horizontal sync width
+	DB 25 		; R4 - Vertical total
+	DB 4  		; R5 - Vertical total adjust
+	DB HEIGHT 	; R6 - Number of vertical character lines displayed
+	DB 25 		; R7 - Vertical sync position
+	DB 0  		; R8 - Interlace mode
+	DB 9  		; R9 - scan lines per vertical character line minus one
+	DB 01001000B	; R10 - Fast blink cursor starting at line 8
+	DB 8  		; R11 - Cursor end at line 8
+	DB 0  		; R12 - Memory starting address (MSB)
+	DB 0  		; R13 - Memory starting address (LSB)
+	DB 0  		; R14 - Cursor starting address (MSB)
+	DB 0  		; R15 - Cursor starting address (LSB)
+
+	VP60L=.-VPAR60	; Number of registers in table
+	SUBTTL Search and dispatch
+
+; SCHAR	-- Search for character in a table
+;
+; ENTRY:	A= byte to search for
+;		BC= number of entries in table
+;		HL= Beginning of table to search
+;
+; TABLE:	BYTE1
+;		ADDRESS1
+;		(repeated total of BC byte/address pairs)
+;
+; FUNCTION:	If some BYTEn matches A, jump to ADDRESSn.
+;		If not found, jump to last address in table.
+;
+; REFERENCES:	None
+;
+; USES:		D,E,H,L
+
+SCHAR:	LD DE, 2		; DE :== Length of entries -1
+SCHR.1:	CPI			; Search for byte in A.
+	JR Z, SCHR.2		; Jump if found.
+	JP PO, SCHR.2		; or if table does not have specified entry
+	ADD HL, DE		; Check next entry in table
+	JP SCHR.1
+
+SCHR.2:	LD E, (HL)		; Entry found, or ran out of table
+	INC HL			; Point to address
+	LD D, (HL)		; Pick up address from table
+	EX DE, HL		; Jump to that address
+	JP (HL)
+	SUBTTL Scrolling
+
+; SCROLL -- Scroll a portion of the screen
+;
+; ENTRY:	A = number of lines to scroll
+;		    positive to scroll up (normal direction)
+;		    negative to scroll down (reverse scrolling)
+;		B = First line number of scrolling region (0 is top line)
+;		C = Last line number of scrolling region
+;
+; REFERENCES:	HOME
+;		NSCRLL, NSCR80, FIRST, LAST (local variables)
+;
+; CALLS:	CRSCNV
+;
+; USES:		A, B, C, D, E, H, L
+;
+; Method:	If the scrolling window is small, scrolling is
+;		accomplished by a memory copy.  Otherwise, the
+;		CRT controller display starting address is changed and
+;		the non-scrolling portion of memory is copied.
+;		Lines moving into scrolling region are cleared.
+;
+;		If scrolling not allowed, wait till it is.
+
+MG2:	LD A, C			; Come here to scroll maximum distance
+	SUB B			; (just enough to clear whole scroll region)
+	INC A			; Direction of scroll won't matter.
+
+SCROLL:	LD (NSCRLL), A		; Save scroll distance
+
+	OR A			; Check for entire window cleared
+	JP M, MG1		; (LAST-FIRST+1) - |NSCRLL|  (number of lines
+	NEG; A			; Get -NSCRLL		      left uncleared)
+MG1:	INC A
+	ADD C			; +LAST
+	SUB B			; -FIRST
+	JP M, MG2		; If whole window+ cleared, set NSCRLL to max
+
+	LD A, B			; Save scrolling parameters
+	LD (FIRST), A
+	LD A, C
+	LD (LAST), A
+
+	CALL SWAIT		; Wait till scrolling okay
+
+	LD HL, MULT80		; NSCR80 = |NSCRLL| * 80
+	LD A, (NSCRLL)
+	ADD A, A		; Find index into multiply by 80 table
+	JP P, SCR1.0		; Need magnitude of NSCRLL
+	NEG ; A
+SCR1.0:	ADD A, L		; MULT80 table must be all on one page
+	LD L, A
+	LD E, (HL)		; Get 16 bit answer
+	INC HL
+	LD D, (HL)
+	LD (NSCR80), DE
+
+	LD A, (FIRST)		; Size of scrolling window determines
+	LD B, A			; whether we scroll or copy it
+	LD A, (LAST)
+	SUB A, B
+	CP A, 19		; If 20 lines or more, hardware scroll it
+	LD A, (NSCRLL)		; Get direction flag
+	JR C, SCR1.1		; Jump if less than 20 lines
+
+	TSTA			; Check direction of scroll
+	JP M, S004		; scroll down most of screen
+	JR S002			; scroll up most of screen
+
+SCR1.1:	TSTA			; Check direction of scroll
+	JP M, S003		; Minus is down
+				; ** fall though into scroll up routine **
+				; ** A must contain NSCRLL for S001, S002 **
+; ** Scroll UP less than half the screen
+; Scrolling is done by copying the lines being scrolled
+
+S001:	LD B, A			; Source = FIRST + NSCRLL
+	LD A, (FIRST)		; leave source in B for blanking routine
+	ADD A, B		; Came into this routine with NSCRLL in A
+	LD B, A
+
+	LD A, (LAST)		; Move_lines = last - source + 1
+	SUB A, B
+	INC A
+	CALL SCRLL2		; Move the lines
+
+	JR BLANKU		; Jump to blanking
+
+
+
+
+; *** Scroll UP over half the Screen ***
+; Non-scrolling lines are copied, scrolling lines moved by changing HOME
+
+; Copy the non-scrolling lines above the scrolling section
+; Lines are copied NSCRLL lines down (the screen)
+
+S002:	LD A, (FIRST)		; Source = first - 1
+	LD B, A			; B = source line, A = Move_lines
+	DEC B			; Size of section to move is (first - beginning)
+	CALL SCRLL1		; Copy that section down NSCRLL lines
+
+; Copy non-scrolling lines below the scrolling section
+; Lines are copied NSCRLL lines down (the screen)
+
+	LD B, HEIGHT-1		; Source = last
+	LD A, (LAST)		; Move_lines = end - last
+	NEG; A
+	ADD A, B
+	CALL NZ, SCRLL1		; Copy the lines if any there
+
+; Update the screen home position
+
+	LD HL, (HOME)		; Screen home position moves down
+	LD BC, (NSCR80)		; NSCRLL lines
+	ADD HL, BC
+	LD A, H			; Keep HOME in center of RAM range
+	AND A, <VRAM+VRAMM>/256	; Clear any carry out of 11 bits on above ADD
+	LD H, A
+	LD (HOME), HL
+
+; Clear the newly uncovered lines
+
+BLANKU:	LD A, (NSCRLL)		; size = NSCRLL
+	LD D, A
+	LD A, (LAST)		; Start = LAST - NSCRLL + 1
+	SUB A, D
+	INC A
+	LD B, A
+	JR SCRLLR		; Go to common return
+; ** Scroll DOWN less than half the screen
+; Scrolling is done by copying the lines being scrolled
+
+S003:	LD B, A			; Source end = last - scroll_lines
+	LD A, (LAST)		; Came into this routine with NSCRLL in A
+	ADD A, B		; NSCRLL is minus scroll_lines
+	LD B, A			; Store source in B
+
+	LD A, (FIRST)		; Move_lines = (last - first + 1) - scroll_line
+	NEG; A			; Move_lines = source - first + 1
+	ADD A, B		; Store Move_lines in A
+	INC A
+	CALL SCRLL1		; Move the lines
+	JR BLANKD		; Go blank the new lines
+
+
+
+
+; *** Scroll DOWN over half the Screen ***
+; Non-scrolling lines are copied, scrolling lines moved by changing HOME
+
+; Copy non-scrolling lines below the scrolling section
+; Lines are copied up (the screen) by NSCRLL lines
+
+S004:	LD A, (LAST)		; Source = last + 1
+	LD B, A			; Put source in B
+	INC B
+
+	NEG; A			; Move_lines = end - LAST
+	ADD A, HEIGHT-1		; Put move_lines in A
+	CALL NZ, SCRLL2		; Copy the lines if any there
+
+; Copy non-scrolling lines above the scrolling section
+; Lines are copied up (the screen) by NSCRLL lines
+
+	LD B, 0			; Source = beginning
+	LD A, (FIRST)		; Move_lines = FIRST - beginning
+	CALL SCRLL2		; Copy the lines
+
+; Update the screen home position
+
+	LD HL, (HOME)		; Screen home position moves up
+	LD BC, (NSCR80)		; NSCRLL lines
+	TSTA			; Clear carry flag for subtract
+	SBC HL, BC
+	LD A, H			; Keep in range VRAM to VRAM+VRAMM
+	AND A, <VRAM+VRAMM>/256	; Clear any bits borrowed from
+	OR A, <VRAM>/256	; and set those which are supposed to be set
+	LD H, A
+	LD (HOME), HL
+
+; Clear the newly uncovered lines
+
+BLANKD:	LD A, (FIRST)		; start = FIRST
+	LD B, A
+	LD A, (NSCRLL)		; size = |NSCRLL!
+	NEG ; A
+	LD D, A
+				; Fall into SCRLLR
+				; Fall though from previous page
+
+; Common return.  Finishes blanking scrolled lines
+; B is first line to blank, D is number of lines to blank
+
+SCRLLR:	LD C, 0			; Begin blanking in column 0
+	CALL CNVRT		; HL:== Starting address of blanking
+	CALL BLANK		; Erase it
+
+SCRLWI:	LD C, 20		; Timeout on NMI wait.  Sometimes hardware
+	LD B, C			;   loses NMI enable, we re-enable here.
+	LD HL, MODEI		; Wait for NMI to update CRT home
+	RES BITNUM(MI.NMI), (HL);   to clean up appearence.
+SCRLW:	BIT BITNUM(MI.NMI), (HL); Stops new lines from coming up before
+	JR NZ, SCRLWD		; scrolling completed.
+	DJNZ SCRLW		; Keep track of how long we've checked
+	DEC C
+	JR NZ, SCRLW
+	LD A, VA.CAM		; Just outputing a known value here
+	OUT (VP.AR+VB.NMI), A	; We lost NMI enable, re-enable
+	JR SCRLWI
+
+SCRLWD:	RET
+
+
+; SCRLL1 - Copy lines down on the screen
+; Source is moved down by |NSCRLL| lines.
+;
+;	B last line number of source section
+;	A number of lines in each section
+
+SCRLL1:	LD C, 79		; C = source column (end of line)
+	LD D, A			; Save line count
+	CALL CNVRT		; put source address in HL
+	LD A, D			; Restore line count
+	LD DE, (NSCR80)		; Destination line = Source + scroll_lines
+	EX DE, HL		; dest_addr = source_addr + NSCR80
+	ADD HL, DE		; HL:== source
+	EX DE, HL		; DE:== destination
+	JR COPYMD		; Copy the lines
+
+
+
+
+; SCRLL2 - Copy lines up on the screen
+; Source is moved up by A lines.
+;
+;	B first line number of source section
+;	A number of lines in the section
+
+SCRLL2:	LD C, 0			; C = source column (beginning of line)
+	LD D, A			; Save line count
+	CALL CNVRT		; put source address in HL
+	LD A, D			; Restore line count
+	LD BC, (NSCR80)		; Destination line = Source - scroll_lines
+	LD D, H			; Save a copy of source
+	LD E, L			; dest addr = source addr - NSCR80
+	TSTA			; Clear carry for subtract
+	SBC HL, BC		; HL:== source
+	EX DE, HL		; DE:== destination
+	JR COPYMI		; Copy the lines
+	SUBTTL Copy lines in Video RAM
+
+; COPYMI -- COPY MEMORY INCREMENTING
+;
+;	Used to copy lines of video RAM.
+;	Addresses should be in center of RAM, to give auto wraparound
+;	if we go beyond end of wrap (bits A11-A13 are not decoded)
+;
+; ENTRY:	HL = source address (first byte of source)
+;		DE = destination address (first byte of destination)
+;		A = number of lines to transfer
+;
+; EXIT:		HL = first byte of source
+;		DE = first byte of destination
+;
+; USES:		A, B, D, E, H, L
+
+COPYMI:	TSTA			; Check size of block
+	RET Z			; Check for no bytes to transfer
+	LD B, A			; Keep line counter in B
+
+CPMI.1:	PUSH BC			; Save B (count of 80 bit groups)
+	LD BC, WIDTH		; One lines worth of characters
+	LDIR			; From (HL) to (DE)
+	POP BC
+
+	DJNZ CPMI.1
+	RET
+; COPYMD -- COPY MEMORY DECREMENTING
+;
+;	Used to copy lines of video RAM.
+;	Addresses should be in center of RAM, to give auto wraparound
+;	if we go beyond end of wrap (bits A11-A13 are not decoded)
+;
+; ENTRY:	HL = source address (last byte of source)
+;		DE = destination address (last byte of destination)
+;		A = number of lines to transfer
+;
+; EXIT:		HL = 1 byte before first source byte
+;		DE = 1 byte before first destination byte
+;
+; USES:		A, B, D, E, H, L
+
+COPYMD:	TSTA
+	RET Z			; Check for nothing to transfer
+	LD B, A			; Keep line count in B
+
+CPMD.1:	PUSH BC			; Save B (count of 80 byte groups)
+	LD BC, WIDTH		; One lines worth of characters
+	LDDR			; From (HL) to (DE)
+	POP BC
+
+	DJNZ CPMD.1
+	RET
+	SUBTTL Blank lines in Video RAM
+
+; BLANK -- Blank lines in RAM
+;
+; ENTRY:	D =  number of lines to blank
+;		HL = starting address of bytes to blank
+;		     address should be centered in video RAM so wraparound OK
+;
+; USES:		A, B, C, H, L
+
+BLANK:	LD A, D			; Multiply *5 for number of 16 byte blocks
+	ADD A, A		; *2
+	RET Z			; If 0 lines, blank nothing
+	ADD A, A		; *4
+	ADD A, D		; *4 + *1
+	LD B, A
+
+	LD C, ' '		; C:== Fill character
+	LD A, (MODED)		; Allow reverse video
+	BIT BITNUM(MD.RV1), A
+	JP Z, BLNK.1
+	LD C, ' '+$80
+
+BLNK.1:	REPEAT 16,<
+	LD (HL), C
+	INC HL>			; Line consists of 80 blanks
+	DJNZ BLNK.1		; Do next 16 bytes
+	RET
+	SUBTTL Convert Line/Column to address
+
+; CNVRT -- Return absolute address of a position on the screen
+;
+; ENTRY:		B= line   C= column
+;			B must be in the range of 0-24
+;
+; EXIT:			HL = address of character position
+;			   = HOME + line*80 + column
+;
+; REFERENCES:		HOME
+;
+; USES:			A, H, L
+
+CNVRT:	PUSH DE
+
+	LD HL, MULT80		; HL :== MULT80 (multiply by 80 table)
+	LD A, B			; A  :== LINE   (cursor line number)
+	ADD A, A		; HL :== MULT80 + LINE*2 (find index into table)
+	ADD A, L
+	LD L, A
+	LD E, (HL)		; DE :== (HL)  (DE :== LINE * 80)
+	INC HL
+	LD D, (HL)
+	EX HL, DE		; HL :== DE (= line * 80)
+	LD A, C			; A  :== COLUMN (cursor column number)
+	ADD A, L		; HL :== LINE * 80 + COLUMN
+	LD L, A
+	JP NC, CNV.2
+	INC H
+
+CNV.2	LD DE, (HOME)		; DE :== HOME   (screen memory base)
+	ADD HL, DE		; HL :== LINE * 80 + COLUMN + HOME
+
+	POP DE
+	RET
+
+
+; MULT80 -- Table to multiply by 80
+
+	IFN < <.+HEIGHT*2-1>&$FF00 - .&$FF00>,<	; If it wouldn't fit on page
+	LOC <.&$FF00>+$100>			; Then start on next page
+
+MULT80:	ZZ=0
+	REPEAT HEIGHT,<
+	WORD	ZZ * 80
+	ZZ=ZZ+1>
+	SUBTTL I/O Wait routines -- Wait for character to display
+
+; NXTCHR - Return next character from display buffer.
+;	Waits till a character is available.
+;	Other tasks are performed during the wait as required.
+;	This is the most common place for the idle terminal to spend its time.
+;
+; Entry:	NONE
+;
+; Exit:		A = Character from display buffer
+;
+; Uses:		A, B, C, D, E, H, L
+
+NXTCHR:
+
+; If SETUP, ERASE, or key character in buffer, then don't check DISBUF
+; until these things are taken care of.  AUXBUF is of a lower priority
+; and can wait until DISBUF is empty to be serviced.
+
+	LD A, (MODEJ)		; Check for SETUP, ERASE, or Key character
+	AND A, MJ.STUP+MJ.ERA+MJ.KEY
+	JR NZ, NXTCH1		; If anything needs service
+	CALL Z, GETDIS		; Get a character from display buffer
+	RET NC			; Return if found character
+
+; If SETUP mode, get out of here
+
+NXTCH1:	LD A, (MODEJ)
+	BIT BITNUM(MJ.STUP), A	; Setup mode has its own input routine
+	JP NZ, NXTSET
+
+; Erase key action routine
+
+	BIT BITNUM(MJ.ERA), A	; Test for erase needed
+	CALL NZ, DOESCE		; Erase requested, do it
+	LD HL, MODEJ		; And clear flag whether we erased or not
+	RES BITNUM(MJ.ERA), (HL)
+
+; Empty keyboard buffer into transmit or display buffer
+
+	CALL GETKEY		; Transfer keyboard characters
+	CALL NC, KEYENC		; If have a character, encode & output
+
+; Return 'local mode' & 'local copy' keys from AUXBUF
+
+	CALL GETAUX
+	RET NC			; If AUXBUF had one, return it
+	JP NXTCHR
+	SUBTTL I/O Wait routines -- Setup mode display character getter
+
+; Setup mode input routine
+; Don't use DISBUF in SETUP mode.  Characters come from AUXBUF.
+; If XON/XOFF handshaking not allowed, DISBUF is continuously flushed
+; to keep it from overflowing (characters are lost).
+; Allow SETUP to run when AUXBUF is empty.
+
+NXTSET:	LD A, (MODEJ)
+	BIT BITNUM(MJ.XON), A	; Test for smart ^S/^Q handling
+	CALL Z, GETDIS		; If not, flush characters from host
+
+	CALL GETAUX		; Get a character from auxiliary buffer
+	RET NC			; If we got a character, return it
+
+	LD A, (MODEJ)		; Watch for leaving setup mode
+	BIT BITNUM(MJ.STUP), A
+	JP Z, NXTCHR		; If so, go back to normal input routine
+
+; There aren't any characters for terminal, resume setup mode code
+; so it can generate more characters.
+
+	CALL RETSET		; Return to setup mode
+	JP NXTSET		; Return when SETUP has a character
+
+; RETSET -- Return to SETUP program
+;
+;	Resume SETUP program.
+;	Return to caller of RETSET (Display processor) when SETUP calls RETDIS.
+;
+;	Destroys A, B, C, D, E, H, L
+
+RETSET:	LD (MAINSP), SP		; Use SETUP mode stack
+	LD SP, (SETSP)		; Return from RETSET only when SETUP calls
+	RET			;   RETDIS
+	SUBTTL I/O Wait routines -- Hold Screen Wait
+
+; SWAIT -- Wait for scroll key
+;	If MJ.NSC (no scroll flag) is clear, return immediately
+;	If set, wait for it to be cleared by SCROLL key, or MJ.ERA
+;	to be set by erase key, or MJ.STUP to be set by SETUP key.
+;
+;	If no XON/XOFF handshaking allowed, flush DISBUF during wait.
+;	Handle keyboard processing during wait.
+;
+;	Destroys A, B, C, D, E, H, L
+
+SWAIT:	LD HL, MODED		; Disable cursor
+	SET BITNUM(MD.NOC), (HL)
+
+	CALL SWAIT1	 	; Wait for scrolling
+
+	LD HL, MODED		; Re-enable cursor
+	RES BITNUM(MD.NOC), (HL)
+
+	RET
+
+SWAIT1:	LD A, (MODEJ)
+
+	BIT BITNUM(MJ.NSC), A	; Check for no-scroll mode
+	RET Z			; If not set, continue immediately
+
+	BIT BITNUM(MJ.ERA), A	; Return if erase key pushed
+	RET NZ
+
+	BIT BITNUM(MJ.STUP), A	; Return if SETUP mode
+	RET NZ
+
+	BIT BITNUM(MJ.XON), A	; Test for smart ^S/^Q handling
+	CALL Z, GETDIS		; If not, flush characters from host
+
+	CALL GETKEY		; Transfer keyboard characters
+	CALL NC, KEYENC		; If have a character, encode & output
+	JP SWAIT1
+	SUBTTL Keyboard Encoding -- Encoding routine
+
+; KEYENC - Encode keyboard
+;
+; Entry:	B = Key number and control flag
+;		C = Keyboard hardware flags
+;
+; Exit:		None
+;
+; References:	KEYSTO, SHFTBL, and other conversion tables
+;
+; Uses:		A, B, C, D, E, H, L
+;
+; Results:	Key characters are put in display or transmit buffer.
+;		Which one depends on whether on or off line.
+
+KEYENC:	LD (SAVKEY), BC		; Save keyboard values in RAM so we can
+				;   restore them after changing BC.
+
+	LD A, B			; If character is printable ASCII, jump
+	AND A, ~KB.CTL		; Ignore control key for now
+	CP A, 32
+	JP NC, KE3.0
+
+	LD A, (MODEK)		; D:= keyboard flags
+	LD D, A			;     (only for bit tests below)
+
+; Generate index into table TBLE1.
+;	Bits making up index are described with TBLE1.
+;	B has key code, C has hardware key flags, D has MODEK
+
+	LD E, 0			; Index is originally zero
+
+	BIT BITNUM(KB.SHFT), C	; Set shift bit because of shift key
+	JR Z, KE1.0
+	SET 2, E
+KE1.0:
+	BIT BITNUM(MK.KPS), D	; Set shift bit because of shift mode
+	JR Z, KE1.1
+	SET 2, E
+KE1.1:
+	BIT BITNUM(MK.KPA), D	; Set alt keypad mode bit
+	JR Z, KE1.2
+	SET 3, E
+KE1.2:
+	BIT BITNUM(@20), B	; Keys 20-37 are keypad (or escape)
+	JR Z, KE1.3		; Set keypad bit
+	SET 4, E		;  1 is keypad
+KE1.3:				;  0 is function
+	BIT BITNUM(MK.ANS), D	; Set ANSI bit
+	JR Z, KE1.4
+	SET 5, E
+KE1.4:
+
+; Find function key encoding table using index just calculated.
+; Search table for key number in B
+
+	LD HL, TBLE1		; Get proper table and length of table
+	LD D, 0
+	ADD HL, DE		; HL:== Address of table
+	LD E, (HL)		; BC:== Length of table
+	INC HL
+	LD D, (HL)
+	INC HL
+	LD C, (HL)
+	INC HL
+	LD B, (HL)
+	EX DE, HL
+
+	LD A, HI(SAVKEY)	; A = Key to search for
+	AND A, ~KB.CTL		;  (= key number with no control flag)
+	CPIR			; Search for key
+	JP PO, KE3.0		; Key not in table, encode as normal
+
+; Loop to output whatever key generates
+
+KE2.1:	LD A, (HL)		; HL:== Address of string
+	CP A, CR		; Carriage return is NOT a delimiter
+	JR Z, KE2.1A
+	CP A, 32		; WHILE (valid character)
+	JP C, KE9.0		;    EXIT CONDITION
+KE2.1A:
+	BIT BITNUM(ESCF), A	;	Escape flags causes escape to be sent
+	JR Z, KE2.2		;	before character.
+	LD A, ESC
+	EX DE, HL		;	Save HL during KEYSTO
+	CALL KEYSTO
+	EX DE, HL
+	LD A, (HL)		;	Get back character without escape flag
+	AND A, ~ESCF
+
+KLUDGE:	EX DE, HL		; Save HL while we play
+	LD HL, MODEK		; Get bits we want to look at
+	BIT BITNUM(MK.CKM), (HL); Check to see if we want to play with it
+	EX DE, HL		; Save first, shoot later
+	JR Z, KE2.2		; Go away if not
+	CP A,'['		; Check for the character we want to blitz
+	JR NZ, KE2.2		; Not there, just skip this
+	LD A,'O'		; The new character to kludge in
+
+
+KE2.2:
+	EX DE, HL		;	Save HL during KEYSTO
+	CALL KEYSTO
+	EX DE, HL
+	INC HL			;	Make HL point to next character to send
+	JP KE2.1		; END WHILE
+
+; Key is not a function/keypad key
+
+KE3.0:	LD BC, (SAVKEY)		; Get back key number and flags
+	LD A, B			; Get back character
+	AND A, ~KB.CTL		; Clear control flag
+
+; Scroll key
+
+	CP A, @37		; If character was a scroll key
+	JP NZ, KE3.5
+
+	LD HL, MODEJ		; HL:== address of flags
+	LD A, (HL)		; A:== scroll related flags
+	BIT BITNUM(KB.SHFT), C	; Was it a shift scroll?
+	JR NZ, KE3.4
+	XOR A, MJ.NSC		; No shift, Toggle scroll allowed bit
+	JR KE3.3
+KE3.4:	XOR A, MJ.PAG		; Shift, Toggle hold page bit
+	BIT BITNUM(MJ.PAG), A	; If it was just cleared,
+	JR NZ, KE3.3
+	AND A, ~MJ.NSC		; Enable scrolling again
+KE3.3:	LD (HL), A		; Store back flags
+	JP KE9.0		; End if
+
+; Erase key
+
+KE3.5:	CP A, @05		; If character was erase key
+	JR NZ, KE3.7
+
+	LD HL, MODEJ
+	SET BITNUM(MJ.ERA), (HL) ;   Note erase key pushed
+	JP KE9.0
+
+; Setup mode key
+
+KE3.7:	CP A, @04		; If set up
+	JR NZ, KE4.0
+
+	LD HL, MODEJ
+	SET BITNUM(MJ.STUP), (HL) ;  Set setup-mode bit
+	JP KE9.0
+KE4.0:
+
+; All other keys.  Fixup some keys that don't shift right.
+
+	BIT BITNUM(KB.SHFT), C
+	JP Z, KE5.0		; If shift key was pressed
+
+	LD HL, SHFTBL		; See if this is a special case one
+	LD BC, SHFTL		; in which case it will be in table.
+KE4.1:	CPI		 	;     Form shifted value from table
+	JR Z, KE4.2		; If found, get it
+	JP PO, KE4.3
+	INC HL			; Need double increment on HL (one in CPI)
+	JR KE4.1		; End if
+KE4.2:	LD A, (HL)		; Special shifted key, get shifted value.
+KE4.3:	LD BC, (SAVKEY)		; Get back key flags and key number
+
+; Fixup alpha keys if upper case lock is on
+
+KE5.0:	BIT BITNUM(KB.CPLK), C
+	JR Z, KE5.1		;  If caps lock key on
+	CP A, 'a'		;  and a lower case key
+	JR C, KE5.1
+	CP A, 'z'+1		;       Make upper case
+	JR NC, KE5.1
+	AND A, %11011111	;  End if
+KE5.1:
+
+; Form control characters if control key pushed
+;	check for special control characters
+
+	BIT BITNUM(KB.CTL), B
+	JP Z, KE6.0		;  If control key struck
+	CP A, '@'		;  And control code exists
+	JP C, KE6.0
+	CP A, 'z'+1		;    Form control control codes
+	JP NC, KE6.0
+	AND A, %00011111	;  End if
+
+; ^S
+
+	CP A, XOFF		; If (control-S from user)  then
+	JP NZ, KE7.0
+
+	LD HL, MODEI		; Has terminal ^S'd host?
+	DI			; Interrupt may change MI.XOFF
+	BIT BITNUM(MI.XOFF), (HL) ; If so, this ^S would be ignored when
+	JP Z, KE7.3		; terminal ^Q's after emptying buffer.
+	RES BITNUM(MI.XOFF), (HL); So, instead, just forget we ever sent ^S
+KE7.3:	EI
+KE7.0:				; And send ^S anyway
+
+; ^Q
+
+	CP A, XON		; If (control-Q from user)  then
+	JP NZ, KE6.0
+
+	LD HL, MODEJ
+	RES BITNUM(MJ.NSC), (HL) ;    Clear no-scroll
+
+	LD HL, MODEI		; See if terminal has sent ^S
+	DI			; Interrupt also uses MI.XOFF, DEMPTY
+	BIT BITNUM(MI.XOFF), (HL) ; If so, don't cancel with ^Q
+	JP NZ, KE7.1		; We will send ^Q anyway when buffer emptied
+
+	LD C, A			; Save character
+	LD A, (DEMPTY)		; Send ^Q only if buffer has room for more.
+	LD B, A			; If we stoped because of scroll, and then user
+	LD A, (DFILL)		; types ^S, then ^Q to continue, ^Q is sent out
+	SUB A, B		; even though buffer is already full.
+	AND A, DISLEN-1		; A:= character in buffer
+	CP A, DISLEN*3/4	; Is buffer more than 3/4 full?
+	LD A, C			; Restore character
+	JP C, KE7.2		; Jump if not 3/4 full
+	SET BITNUM(MI.XOFF), (HL) ; Remember to send ^Q later
+KE7.1:	EI
+	JP KE9.0
+KE7.2:	EI
+
+KE6.0:
+
+; Normal character in A, send it
+
+	CALL KEYSTO		; Put key character in buffer
+
+KE9.0:	RET
+
+
+
+; KEYSTO -- Store key character in outgoing buffer
+;
+;	If keyboard disabled, do nothing.
+;	If off-line or local copy, put in AUXBUF.
+;	If on-line, put in XMTBUF (local copy puts in both AUXBUF & XMTBUF)
+;
+;	A has character to send
+;
+;	Destroys A, B, H, L
+
+KEYSTO:	LD B, A			; B:= character saved
+	LD A, (MODEK)
+	BIT BITNUM(MK.KID), A	; Is keyboard supposed to be disabled?
+	RET NZ			; If disabled exit
+
+	LD A, LO(SAVKEY)	; Get hardware key flags
+	BIT BITNUM(KB.ONLN), A	; If offline, put character in aux buffer
+	LD A, B			; Get back character
+	JP Z, PUTAUX
+
+	LD A, (MODEJ)		; If in local copy mode,
+	BIT BITNUM(MJ.ECO), A	; put character in AUXBUF too
+	LD A, B			; Get back character
+	CALL NZ,PUTAUX		; Put it in AUXBUF if local copy
+
+	LD A, B			; Get back character
+	JP PUTXMT		; Put character in transmit buffer
+	SUBTTL Keyboard Encoding -- Encoding tables
+
+	ESCF=$80		; Set to preceed character with escape
+
+; Table addresses
+; Table is indexed by a number formed as follows
+; (Note, each entry is 4 bytes, and this is a byte index)
+;
+; Bit 2		Set if shift
+; Bit 3		Set if alternate keypad mode
+; Bit 4		Set if keypad (instead of function key)
+; Bit 5		Set if ANSI
+
+TBLE1:	WORD VFNU, LVFNU
+	WORD VFNS, LVFNS
+	WORD VFAU, LVFAU
+	WORD VFAS, LVFAS
+	WORD VKNU, LVKNU
+	WORD VKNS, LVKNS
+	WORD VKAU, LVKAU
+	WORD VKAS, LVKAS
+	WORD AFNU, LAFNU
+	WORD AFNS, LAFNS
+	WORD AFAU, LAFAU
+	WORD AFAS, LAFAS
+	WORD AKNU, LAKNU
+	WORD AKNS, LAKNS
+	WORD AKAU, LAKAU
+	WORD AKAS, LAKAS
+
+; Key codes (other than normal printable ASCII codes)
+;
+;	@00	F1
+;	@01	F2
+;	@02	F3
+;	@03	F4
+;	@04	F5
+;	@05	Erase
+;	@06	White
+;	@07	Read
+;	@10	Back space
+;	@11	Tab
+;	@12	Line feed
+;	@15	Carriage return
+;	@16	White
+;	@20	Key 0
+;	@21	Key 1
+;	@22	Key 2
+;	@23	Key 3
+;	@24	Key 4
+;	@25	Key 5
+;	@26	Key 6
+;	@27	Key 7
+;	@30	Key 8
+;	@31	Key 9
+;	@32	Key .
+;	@33	Escape
+;	@34	Enter
+;	@37	Scroll
+
+; ANSI
+; Function keys
+; Alternate or Numeric
+; Shifted
+
+AFNS:
+AFAS:
+
+; Unshifted
+
+AFNU:
+AFAU:	BYTE @06, ESCF+'O', 'P'
+	BYTE @07, ESCF+'O', 'Q'
+	BYTE @16, ESCF+'O', 'R'
+	BYTE @00, ESCF+'O', 'S'
+	BYTE @01, ESCF+'O', 'm'
+	BYTE @02, ESCF+'O', 'l'
+	BYTE @03, ESCF+'O', 'V'
+
+	LAFNS= .- AFNS
+	LAFNU= .- AFNU
+	LAFAS= .- AFAS
+	LAFAU= .- AFAU
+
+; ANSI
+; Keypad
+; Numeric mode
+; Shifted
+
+AKNS:	BYTE @21, ESCF+'[', 'L'
+	BYTE @22, ESCF+'[', 'B'
+	BYTE @23, ESCF+'[', 'M'
+	BYTE @24, ESCF+'[', 'D'
+	BYTE @25, ESCF+'[', 'H'
+	BYTE @26, ESCF+'[', 'C'
+	BYTE @27, ESCF+'[', '4', 'h'
+	BYTE @30, ESCF+'[', 'A'
+	BYTE @31, ESCF+'[', 'P'
+
+; Unshifted
+
+AKNU:	BYTE @20, '0'
+	BYTE @32, '.'
+	BYTE @34, @15
+	BYTE @21, '1'
+	BYTE @22, '2'
+	BYTE @23, '3'
+	BYTE @24, '4'
+	BYTE @25, '5'
+	BYTE @26, '6'
+	BYTE @27, '7'
+	BYTE @30, '8'
+	BYTE @31, '9'
+
+	LAKNS= .- AKNS
+	LAKNU= .- AKNU
+
+; ANSI
+; Keypad
+; Alternate
+; Shifted
+
+AKAS:	BYTE @21, ESCF+'[', 'L'
+	BYTE @22, ESCF+'[', 'B'
+	BYTE @23, ESCF+'[', 'M'
+	BYTE @24, ESCF+'[', 'D'
+	BYTE @25, ESCF+'[', 'H'
+	BYTE @26, ESCF+'[', 'C'
+	BYTE @27, ESCF+'[', '4', 'h'
+	BYTE @30, ESCF+'[', 'A'
+	BYTE @31, ESCF+'[', 'P'
+
+; Unshifted
+
+AKAU:	BYTE @21, ESCF+'O', 'q'
+	BYTE @22, ESCF+'O', 'r'
+	BYTE @23, ESCF+'O', 's'
+	BYTE @24, ESCF+'O', 't'
+	BYTE @25, ESCF+'O', 'u'
+	BYTE @26, ESCF+'O', 'v'
+	BYTE @27, ESCF+'O', 'w'
+	BYTE @30, ESCF+'O', 'x'
+	BYTE @31, ESCF+'O', 'y'
+	BYTE @20, ESCF+'O', 'p'
+	BYTE @32, ESCF+'O', 'n'
+	BYTE @34, ESCF+'O', 'M'
+
+	LAKAS= .- AKAS
+	LAKAU= .- AKAU
+
+; VT52
+; Function keys
+; Alternate or Numeric
+; Shifted
+
+VFNS:
+VFAS:
+
+; Unshifted
+
+VFNU:
+VFAU:	BYTE @06, ESCF+'P'
+	BYTE @07, ESCF+'Q'
+	BYTE @16, ESCF+'R'
+	BYTE @00, ESCF+'S'
+	BYTE @01, ESCF+'m'
+	BYTE @02, ESCF+'l'
+	BYTE @03, ESCF+'V'
+
+	LVFNS= .- VFNS
+	LVFNU= .- VFNU
+	LVFAS= .- VFAS
+	LVFAU= .- VFAU
+
+
+; VT52
+; Keypad
+; Numeric mode
+; Shifted
+
+VKNS:	BYTE @21, ESCF+'L'
+	BYTE @22, ESCF+'B'
+	BYTE @23, ESCF+'M'
+	BYTE @24, ESCF+'D'
+	BYTE @25, ESCF+'H'
+	BYTE @26, ESCF+'C'
+	BYTE @27, ESCF+'@'
+	BYTE @30, ESCF+'A'
+	BYTE @31, ESCF+'N'
+
+; Unshifted
+
+VKNU:	BYTE @20, '0'
+	BYTE @32, '.'
+	BYTE @34, @15
+	BYTE @21, '1'
+	BYTE @22, '2'
+	BYTE @23, '3'
+	BYTE @24, '4'
+	BYTE @25, '5'
+	BYTE @26, '6'
+	BYTE @27, '7'
+	BYTE @30, '8'
+	BYTE @31, '9'
+
+	LVKNS= .- VKNS
+	LVKNU= .- VKNU
+
+; VT52
+; Keypad
+; Alternate
+; Shifted
+
+VKAS:	BYTE @21, ESCF+'L'
+	BYTE @22, ESCF+'B'
+	BYTE @23, ESCF+'M'
+	BYTE @24, ESCF+'D'
+	BYTE @25, ESCF+'H'
+	BYTE @26, ESCF+'C'
+	BYTE @27, ESCF+'@'
+	BYTE @30, ESCF+'A'
+	BYTE @31, ESCF+'N'
+
+; Unshifted
+
+VKAU:	BYTE @21, ESCF+'?', 'q'
+	BYTE @22, ESCF+'?', 'r'
+	BYTE @23, ESCF+'?', 's'
+	BYTE @24, ESCF+'?', 't'
+	BYTE @25, ESCF+'?', 'u'
+	BYTE @26, ESCF+'?', 'v'
+	BYTE @27, ESCF+'?', 'w'
+	BYTE @30, ESCF+'?', 'x'
+	BYTE @31, ESCF+'?', 'y'
+	BYTE @20, ESCF+'?', 'p'
+	BYTE @32, ESCF+'?', 'n'
+	BYTE @34, ESCF+'?', 'M'
+
+	LVKAS= .- VKAS
+	LVKAU= .- VKAU
+
+	BYTE 0				; End of tables
+
+; Table for encoding regular keys which aren't shifted by hardware.
+
+SHFTBL:	BYTE '''', '"'
+	BYTE '-', '_'
+	BYTE '0', ')'
+	BYTE '2', '@'
+	BYTE '6', '^'
+	BYTE '7', '&'
+	BYTE '8', '*'
+	BYTE '9', '('
+	BYTE ';', ':'
+	BYTE '=', '+'
+	BYTE '[', ']'
+	BYTE '`', '~'
+	BYTE '{', '}'
+	SHFTL = <.- SHFTBL>/2
+	SUBTTL NMI routine
+
+;	NMI - Non-maskable interrupt routine
+;
+;	NMI is the routine executed when a non-maskable interrupt occurs.
+;	The memory starting address and cursor address are loaded into the CRTC.
+;	The off-line button is checked and DTR set accordingly.
+
+NMI:	PUSH AF
+	LD (NMIBC), BC		; Stack space is short, so save in RAM
+	LD (NMIHL), HL		; No need to have space in both stacks
+
+	LD A, VA.SAM		; Start with MSB of display RAM start address
+	OUT (VP.AR), A		; Set address register in CRTC
+	LD A, HI(HOME)		; Get MSB of starting address
+	OUT (VP.RGO), A		; Output to register
+	LD A, VA.SAL		; LSB of start address
+	OUT (VP.AR), A		; Set address register in CRTC
+	LD A, LO(HOME)		; Get LSB of starting address
+	OUT (VP.RGO), A		; Output to register
+
+	LD A, (LINE)		; Get address of cursor
+	LD B, A
+	LD A, (COLUMN)
+	LD C, A
+	CALL CNVRT
+	LD A, (MODED)		; Check for disable cursor
+	BIT BITNUM(MD.NOC), A
+	JR Z, NMI2
+	LD HL, -1		; Set address so big it never gets there
+NMI2:
+	LD A, VA.CAM		; Use register 14 of CRTC, MSB of cursor address
+	OUT (VP.AR), A		; Set address register in CRTC
+	LD A, H			; Get MSB of cursor address
+	OUT (VP.RGO), A		; Output to register
+	LD A, VA.CAL		; Use register 15 of CRTC, LSB of cursor address
+	OUT (VP.AR), A		; Set address register in CRTC
+	LD A, L			; Get LSB of cursor address
+	OUT (VP.RGO+VB.NMI), A	; Output to register and reset NMI
+				; Note, CNVRT assures that cursor address is
+				;   always higher than HOME (within 2048 bytes).
+				;   Otherwise, CRT Control wouldn't reach cursor
+
+	IN A, (KP.2)		; Check on-line bit
+	AND A, KB.ONLN
+	LD A, AB.DTR+AB.RTS	; Set DTR If on-line
+	JP NZ, NMI1
+	CLRA			; Clear DTR if off-line
+NMI1:	OUT (AP.MCR), A
+
+	LD HL, MODEI		; Set flag for sync with scroll routine
+	SET BITNUM(MI.NMI), (HL)
+
+	LD HL, (NMIHL)		; Restore registers
+	LD BC, (NMIBC)
+	POP AF
+	RETN
+	SUBTTL UART/Keyboard Interrupts
+
+; AKI - Handle interrupts from UART/KEYBAORD
+;
+; ENTRY:	NONE
+;
+; EXIT:		NONE
+;
+; REFERENCES:	MODEI, MODEA, XOFF, PUTDIS, GETXMT
+;
+; USES:		ALTERNATE REGISTER SET
+
+AKI:	EX AF, AF'		; Save all registers
+	EXX
+
+	IN A, (KP.2)		; Read keyboard port #2
+	XOR A, KB.BRK!KB.RPT!KB.CPLK!KB.STB	; Some switches get inverted
+	LD D, A			; Save switch values
+
+	BIT BITNUM(KB.BRK), D	; Break switch pressed?
+	JP NZ, AKI1.0		; Jump if there was a break
+
+	IN A, (AP.IIR)		; See if UART is interrupting
+	CP A, AB.RDAI		; See if there is received data available
+	JR Z, AKI2.0		; Jump if it is
+	CP A, AB.TREI		; See if int. was from xmit buff empty
+	JP Z, AKI3.0		; Jump if it is
+
+	BIT BITNUM(KB.STB), D	; Is a keyboard strobe present?
+	JP NZ, AKI4.0		; If so, go read keyboard
+	JP AKI6			; Something shouldn't have interupted
+				;   Lets ignore it.
+
+; BREAK
+
+AKI1.0:	IN A, (AP.LCR)		; Set break signal
+	OR A, AB.SBRK
+	OUT (AP.LCR), A
+AKI1.1:	IN A, (KP.2)		; Read keyboard port #2
+	AND A, KB.BRK		; See if break switch is still pressed
+	JP Z, AKI1.1		; If so, loop
+
+AKI1.2:	IN A, (AP.LCR)		; Clear any break
+	AND A, ~AB.SBRK
+	OUT (AP.LCR), A
+	JP AKI6			; Exit from interrupt routine
+
+; INTERUPT CAUSED BY DATA AVAILABLE FROM UART
+
+AKI2.0:	IN A, (AP.RBR)		; Input data
+	BIT BITNUM(KB.ONLN), D	; See if terminal is on-line
+	JP Z, AKI6		; If off line exit
+	LD E, A			; Save character
+	LD A, (DEMPTY)		; See if we should send a ^S
+	LD B, A			; DFILL - DEMPTY
+	LD A, (DFILL)
+	SUB A, B
+	AND A, DISLEN-1		; Gives characters in buffer
+	CP A, DISLEN*3/4	; Is buffer more than 3/4 full?
+	JP C, AKI2.3		; Jump if not 3/4 full
+	CP A, DISLEN*3/4+2	; Send ^S only twice
+	JP NC, AKI2.3
+
+	LD A, (MODEJ)		; Now see if we are enabled to send one
+	BIT BITNUM(MJ.XON), A
+	JP Z, AKI2.3
+
+	IN A, (AP.LSR)		; See if we can send XOFF now
+	AND A, AB.THRE		; Only if UART xmit not busy
+	LD A, XOFF		; Get XOFF to send
+	JR Z, AKI2.1		; Jump if xmitter full
+	OUT (AP.THR), A		; Not busy, output ^S
+	JP AKI2.2
+AKI2.1:	LD (CHOLD), A		; Set ^S in holding tank
+
+AKI2.2:	LD HL, MODEI		; Set bit in MODEI
+	SET BITNUM(MI.XOFF), (HL)
+AKI2.3:
+	LD A, E			; Get input character
+	CALL PUTDIS		; Put a character in the display buffer
+	JR C, AKI5		; Jump if buffer full-ding the dang bell
+	JR AKI6			; If not full exit without bell
+
+; INTERUPT CAUSED BY TRANSMIT BUFFER EMPTY
+
+AKI3.0:	LD A, (CHOLD)		; Got a character in holding tank?
+	TSTA
+	JR NZ, AKI3.1		; If so, output it first
+
+	CALL GETXMT		; Get character in transmit buffer
+	JR C, AKI3.2		; If nothing there, turn off xmitter
+
+AKI3.1:	OUT (AP.THR), A		; Output character to UART
+	CLRA			; Clear holding tank
+	LD (CHOLD), A		; In case that's where character came from
+	JR AKI6			; Exit interrupt
+
+AKI3.2:	IN A, (AP.IER)		; Turn off transmitter
+	AND A, ~AB.ETRE		; Input UART int. enable reg.
+	OUT (AP.IER), A		; Clear transmitter reg. empty reg.
+	JR AKI6
+
+; INTERRUPT CAUSED BY A KEY STRIKE ON THE KEYBOARD
+
+AKI4.0:	IN A, (KP.1)		; Get key value
+	LD B, A			; Read keyboard flags
+	IN A, (KP.2)		; And invert those switches which get inverted
+	XOR A, KB.BRK!KB.RPT!KB.CPLK!KB.STB
+	LD C, A			; Can read shift flag only after port 1 read.
+				; Thus, what was read before and put in D
+				; is of no use to us now.
+;
+;	SEE IF TO TICK UPON KEYBOARD INPUT
+;
+	LD A,(MODEK)		; Keyboard flags
+	BIT BITNUM(MK.TICK), A	; Tick?
+	JP Z, AKI4.1		; If not to make noise
+	OUT (MP.TICK), A 	; Tic the ticker
+AKI4.1:
+	CALL PUTKEY		; Lets try to put key in buffer
+	JP NC, AKI6		; If no room ding bell
+
+AKI5:	LD A, (MODEJ)		; Does he really want a bell?
+	BIT BITNUM(MJ.BEL), A
+	JP Z, AKI6
+	OUT (MP.BELL), A	; Ding the dang bell
+
+AKI6:	EX AF, AF'		; Exchange all registers
+	EXX
+	EI			; Allow interrupts again
+	RET
+	SUBTTL Buffering -- Put into display buffer
+
+; PUTDIS -- Put a character into Display Buffer
+;
+; ENTRY:	A = character
+;
+; EXIT:		Carry Flag = SET if no room in buffer for character
+;		             CLR if there was room
+;		A = character if and only if carry set (no room)
+;
+; REFERENCES:	DISBUF, DFILL, DEMPTY
+;
+; USES:		A, H, L
+
+PUTDIS:	LD HL, (DFILL)		; Pick up fill pointer
+	LD (HL), A		; Store character in buffer
+
+	LD A, L			; Advance fill pointer
+	INC A			; Need only increment low byte of address
+	AND A, ~DISLEN		; Wraparound by clearing carry out of 7 bits
+
+	LD HL, DEMPTY		; Compare low bytes of DEMPTY & DFILL
+	CP A, LO(HL)		; To see if buffer is too full.
+	JR Z, PTDIS1		; If FILL = EMPTY, then too far
+	LD LO(DFILL), A		; Ok, Store back low byte of fill pointer
+	AND A			; Clear carry flag to indicate no error
+	RET
+
+PTDIS1:	LD HL, (DFILL)		; Get back character from buffer
+	LD A, (HL)		; Their wasn't room for it, but it didn't
+	SCF			; overwrite anything (we never use full buffer)
+	RET			; Return with carry set to indicate error
+	SUBTTL Buffering -- Take out of display buffer
+
+; GETDIS -- Return next character in Display Buffer
+;
+; ENTRY:	none
+;
+; EXIT:		A = character (if available)
+;		Carry Flag = SET if buffer was empty
+;			     CLR if character returned
+;
+; REFERENCES:	DISBUF, DFILL, DEMPTY
+;
+; USES:		A, H, L
+
+GETDIS:	LD HL, (DEMPTY)		; See if anything in buffer
+	LD A, LO(DFILL)		; If FILL = EMPTY, then buffer is empty
+	CP A, L			; High bytes of addresses always equal
+	JR Z, GTDIS1		; If equal, go home without character
+
+	LD A, L			; Advance empty pointer
+	INC A			; Only low byte changes
+	AND A, ~DISLEN		; Wraparound by clearing carry from 7 bits
+	LD LO(DEMPTY), A	; Put back updated empty pointer
+
+	LD A, (HL)		; Pick up character
+	AND A, A		; Clear carry flag (had something in buffer)
+	RET
+
+GTDIS1:	DI			; Keep interrupts from making data not consistant
+	LD HL, MODEI		; See if host computer ^S'd
+	BIT BITNUM(MI.XOFF), (HL)
+	JR Z, GTDIS3		; If so,
+	RES BITNUM(MI.XOFF), (HL)	; Clear bit, we'll have sent ^Q
+	IN A, (AP.LSR)		; Then send XON to start host again
+	AND A, AB.THRE		; Is transmitter ready for XON?
+	LD A, XON		; Pick up XON to send
+	JR NZ, GTDIS2		; Jump if yes, xmitter is ready
+	LD (CHOLD), A		; Put character into hold for xmit routine
+	JR GTDIS3
+GTDIS2:	OUT (AP.THR), A		; Output XON
+GTDIS3:	EI
+
+	SCF			; Return with carry set
+	RET			; Which is 'buffer empty' return
+	SUBTTL Buffering -- Put into transmit buffer
+
+; PUTXMT -- Put a character into Transmit Buffer
+;
+; ENTRY:	A = character
+;
+; EXIT:		Carry Flag = SET if no room in buffer for character
+;		             CLR if there was room
+;		A =character if and only if Carry set (no room)
+;
+; REFERENCES:	XMTBUF, XFILL, XEMPTY
+;
+; USES:		A, H, L
+
+PUTXMT:	LD HL, (XFILL)		; Pick up fill pointer
+	LD (HL), A		; Store character in buffer
+
+	LD A, L			; Advance fill pointer
+	INC A			; Need only increment low byte of address
+	AND A, ~XMTLEN		; Wraparound by clearing carry out of 5 bits
+
+	LD HL, XEMPTY		; Compare low bytes of XEMPTY & XFILL
+	CP A, LO(HL)		; To see if buffer is too full.
+	JR Z, PTXMT2		; If FILL = EMPTY, then too far
+	LD LO(XFILL), A		; Ok, Store back low byte of fill pointer
+
+	DI
+	IN A, (AP.IER)		; Enable 8250 transmit done interrupt
+	BIT BITNUM(AB.ETRE), A	; If transmit done interrupt already on,
+	JR NZ, PTXMT1		;   don't enable again, would force interrupt
+	SET BITNUM(AB.ETRE), A	; So we get interrupt to take this char
+	OUT (AP.IER), A		; If already enabled, so what
+PTXMT1:	EI
+	AND A			; Clear carry flag to indicate no error
+	RET
+
+PTXMT2:	LD HL, (XFILL)		; Get back character from buffer
+	LD A, (HL)		; Their wasn't room for it, but it didn't
+	SCF			; overwrite anything (we never use full buffer)
+	RET			; Return with carry set to indicate error
+	SUBTTL Buffering -- Take out of transmit buffer
+
+; GETXMT -- Return next character in Transmit Buffer
+;
+; ENTRY:	none
+;
+; EXIT:		A = character (if available)
+;		Carry Flag = SET if buffer was empty
+;			     CLR if character returned
+;
+; REFERENCES:	XMTBUF, XFILL, XEMPTY
+;
+; USES:		A, H, L
+
+GETXMT:	LD HL, (XEMPTY)		; See if anything in buffer
+	LD A, LO(XFILL)		; If FILL = EMPTY, then buffer is empty
+	CP A, L			; High bytes of addresses always equal
+	JR Z, GTXMT1		; If equal, go home without character
+
+	LD A, L			; Advance empty pointer
+	INC A			; Only low byte changes
+	AND A, ~XMTLEN		; Wraparound by clearing carry from 5 bits
+	LD LO(XEMPTY), A	; Put back updated empty pointer
+
+	LD A, (HL)		; Pick up character
+	AND A, A		; Clear carry flag (had something in buffer)
+	RET
+
+GTXMT1:	SCF			; Return with carry set
+	RET			; Which is 'buffer empty' return
+	SUBTTL Buffering -- Put into keyboard buffer
+
+; PUTKEY -- Put a key code into Keyboard Buffer
+;
+; ENTRY:	B = value from keyboard encoder
+;		C = flags from keyboard
+;
+; EXIT:		Carry Flag = SET if no room in buffer for character
+;		             CLR if there was room
+;		BC = same as when PUTKEY entered
+;		MJ.KEY bit set
+;
+; REFERENCES:	KEYBUF, KFILL, KEMPTY
+;
+; USES:		A, H, L
+
+PUTKEY:	LD HL, (KFILL)		; Pick up fill pointer
+	LD (HL), C		; Put values in buffer
+	INC L			; Need to store both bytes
+	LD (HL), B		; one at a time
+	INC L			; Also, advance pointer
+
+	LD A, L			; Do wraparound on fill pointer
+	AND A, ~KEYLEN		; Wraparound by clearing carry out of 4 bits
+
+	LD HL, KEMPTY		; Compare low bytes of KEMPTY & KFILL
+	CP A, LO(HL)		; To see if buffer is too full.
+	JR Z, PTKEY1		; If FILL = EMPTY, then too far
+	LD LO(KFILL), A		; Ok, Store back low byte of fill pointer
+
+	LD HL, MODEJ		; Indicate something in buffer
+	SET BITNUM(MJ.KEY), (HL)
+
+	AND A			; Clear carry flag to indicate no error
+	RET
+
+PTKEY1:	SCF			; Return with carry set to indicate error
+	RET
+	SUBTTL Buffering -- Take out of keyboard buffer
+
+; GETKEY -- Return next key code from Keyboard Buffer
+;
+; ENTRY:	none
+;
+; EXIT:		B = value from keyboard encoder  (If something in buffer)
+;		C = flags from keyboard
+;		Carry Flag = SET if buffer was empty
+;			     CLR if character returned
+;
+; REFERENCES:	KEYBUF, KFILL, KEMPTY
+;
+; USES:		A, H, L
+
+GETKEY:	LD HL, (KEMPTY)		; See if anything in buffer
+	LD A, LO(KFILL)		; If FILL = EMPTY, then buffer is empty
+	CP A, L			; High bytes of addresses always equal
+	JR Z, GTKEY1		; If equal, go home without character
+
+	LD C, (HL)		; Pick up keyboard stuff from buffer
+	INC L			; Go to next byte
+	LD B, (HL)		; Get high order byte
+	INC L
+
+	LD A, L			; Wraparound empty pointer
+	AND A, ~KEYLEN		; Wraparound by clearing carry from 4 bits
+	LD LO(KEMPTY), A	; Put back updated empty pointer
+
+	LD A, (HL)		; Pick up character
+	AND A, A		; Clear carry flag (had something in buffer)
+	RET
+
+GTKEY1:	LD HL, MODEJ		; Clear flag saying something in buffer
+	RES BITNUM(MJ.KEY), (HL)
+
+	SCF			; Return with carry set
+	RET			; Which is 'buffer empty' return
+	SUBTTL Buffering -- Put into auxiliary buffer
+
+; PUTAUX -- Put a character into Auxiliary Buffer
+;
+; ENTRY:	A = character
+;
+; EXIT:		Carry Flag = SET if no room in buffer for character
+;		             CLR if there was room
+;
+; REFERENCES:	AUXBUF, AFILL, AEMPTY
+;
+; USES:		A, H, L
+
+PUTAUX:	LD HL, (AFILL)		; Pick up fill pointer
+	LD (HL), A		; Store character in buffer
+
+	LD A, L			; Advance fill pointer
+	INC A			; Need only increment low byte of address
+	AND A, ~AUXLEN		; Wraparound by clearing carry out of 7 bits
+
+	LD HL, AEMPTY		; Compare low bytes of AEMPTY & AFILL
+	CP A, LO(HL)		; To see if buffer is too full.
+	JR Z, PTAUX1		; If FILL = EMPTY, then too far
+	LD LO(AFILL), A		; Ok, Store back low byte of fill pointer
+	AND A			; Clear carry flag to indicate no error
+	RET
+
+PTAUX1:	SCF			; Return with carry set to indicate error
+	RET
+	SUBTTL Buffering -- Take out of auxiliary buffer
+
+; GETAUX -- Return next character in Auxiliary Buffer
+;
+; ENTRY:	none
+;
+; EXIT:		A = character (if available)
+;		Carry Flag = SET if buffer was empty
+;			     CLR if character returned
+;
+; REFERENCES:	AUXBUF, AFILL, AEMPTY
+;
+; USES:		A, H, L
+
+GETAUX:	LD HL, (AEMPTY)		; See if anything in buffer
+	LD A, LO(AFILL)		; If FILL = EMPTY, then buffer is empty
+	CP A, L			; High bytes of addresses always equal
+	JR Z, GTAUX1		; If equal, go home without character
+
+	LD A, L			; Advance empty pointer
+	INC A			; Only low byte changes
+	AND A, ~AUXLEN		; Wraparound by clearing carry from 5 bits
+	LD LO(AEMPTY), A	; Put back updated empty pointer
+
+	LD A, (HL)		; Pick up character
+	AND A, A		; Clear carry flag (had something in buffer)
+	RET
+
+GTAUX1:	SCF			; Return with carry set
+	RET			; Which is 'buffer empty' return
+
+IFN ROM,<			; ROM version
+	DEFINE X (A) <Printx ROM ends at A>
+	X (\.)
+>
+IFE ROM,<			; RAM version
+	DEFINE X (A) <Printx Program RAM ends at A>
+	X (\.-$800)
+>
+	LENENQ=6
+IFN ROM,<			; ROM version
+	LOC 8*1024-LENENQ
+>
+MSGENQ:	ASCII ~000000~
+
+	END

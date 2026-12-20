@@ -1,0 +1,394 @@
+
+.right margin 72
+.no justify
+.title VT100 Z19
+
+.center;Z19
+.center;With VT100 Upgrade
+
+.par 0
+The modified H19/Z19 video terminal is compatible with the DEC VT100 terminal.
+This document describes the modified terminal, refer to the Heathkit or Zenith
+Operation Manual for additional information (information in this document
+supersedes some of the manufactures documentation).
+
+.skip 1
+.center;OFF LINE OPERATION
+
+.par
+The off line mode connects the keyboard directly to the screen.
+Characters coming from the host computer are ignored.
+
+.par
+The modified terminal behaves differently from the original Z19 in that
+depressing the CTRL key while pushing a function key does not perform any
+local function (the control key is ignored for function keys).
+
+.skip 2
+.center;ON LINE OPERATION
+
+.par
+The terminal has a 64 character buffer for receiving characters and holding
+them until the terminal can process them.
+In some cases the buffer can be filled faster than the terminal can process
+the characters.
+In this case, the terminal will send XOFF when the buffer is nearly full and
+XON when the terminal catches up.
+This feature can be disabled, but characters may be lost at high speeds.
+
+.skip 2
+.center;SPECIAL KEYS
+
+.par
+SETUP -- The F5 key puts the terminal in SETUP MODE.
+A menu of current terminal characteristics are displayed.
+They can be changed using the numeric keypad (instructions for doing
+this are also displayed).
+The DIP switches inside the terminal are also displayed.
+These switches set the power-up configuration of the terminal.
+Changing items in the menu also change the DIP switch display.
+The DIP switches may be set by first setting the menu to the desired
+configuration, then setting the DIP switches according to the display.
+Note, the DIP switches may come out upside down in some terminals.
+
+.par
+Note, SETUP erases and doesn't restore the original screen contents.
+In ANSII mode it changes the G0 and G1 character sets to alphanumeric
+and graphics respectively.
+
+.skip 1
+BREAK -- This key causes a continuous space level to be sent to the computer.
+It is generally used (by IBM) to interrupt terminal output.
+The terminal loses characters coming in while BREAK is pushed.
+
+.test page 10
+.skip 1
+SCROLL -- This key may be used to stop computer output to prevent scrolling
+or erasing of the screen.
+The computer must respond to XON/XOFF handshaking, otherwise characters will
+be lost when scrolling is stopped with the SCROLL key.
+
+.par
+SCROLL is a toggle function to stop or start scrolling.
+Pushing it once stops scrolling (it does not stop computer output unless
+that output would cause the screen to scroll).
+Pushing it again allows scrolling (and computer output) to continue.
+Typing a _^Q also allows scrolling to resume.
+SCROLL also disables screen erasure by the FORM FEED character until
+SCROLL is again pressed or _^Q typed.
+
+.par
+SHIFT SCROLL is a toggle function to hold on screen erasure.
+Typing SHIFT SCROLL the first time causes the terminal to stop each time
+it receives a FORM FEED until SCROLL (not shifted) is pushed, the continue
+output after doing the normal erase screen on FORM FEED.
+SHIFT SCROLL does not disable scrolling as an unshifted scroll does.
+
+.par
+The ERASE key may also be used to continue output when in NO SCROLL mode.
+The screen is erased and another screenfull is output.
+Output is again stopped at the bottom of the screen since ERASE does not
+clear NO SCROLL.
+
+.par
+SETUP mode indicates the various modes set with the SCROLL key.
+They are:
+
+.tab stop 15
+.skip 1
+^&Hold Mode\&
+.no fill
+Off	Scrolling and erase allowed
+No Scroll	Output stops at bottom of screen
+Hold Page	Scroll ok, but form feed will enter Page Hold
+Page Hold	Output stopped because of form feed
+.fill
+
+.skip 1
+ERASE -- Erase the screen (local function only).
+
+.skip 1
+VT100 Function Keys -- All VT100 key functions are available but keys
+are not in the same position or labeled in the same way.
+
+.no fill
+.skip 1
+.tab stop 14
+VT100 Key	Z19 Key
+   PF1	 Blue
+   PF2	 Red
+   PF3	 White
+   PF4	  F1
+    -	  F2
+    ,	  F3
+ arrows	Shifted keypad
+.fill
+.skip 1
+Other function keys are as labeled.
+
+.page
+.center;CONTROL CHARACTERS
+
+.skip 1
+.tab stop 15
+.no fill
+
+character	Function
+ (octal)
+  7 (_^G)	Bell
+	May be disabled by changing a terminal parameter.
+ 10 (_^H)	Back space
+ 11 (_^I)	Horizontal tab
+	Tab stops default to every eight columns
+	but may be changed.
+ 12 (_^J)	Line feed
+	New line if new line mode set
+ 13 (_^K)	Vertical tab (Line feed)
+ 14 (_^L)	Form Feed
+	erases screen, stops output if SCROLL or
+	HOLD PAGE is set, SCROLL resumes output.
+ 16 (_^N)	Select G1 character set (graphics in VT52)
+ 17 (_^O)	Select G0 character set (alphanumeric in VT52)
+5+5 (_^E_^E)	Identify terminal on double _^E
+ 30 (_^X)	Cancel escape sequence and display error character
+ 32 (_^Z)	Same as 30
+.fill
+
+.skip 2
+.center;GRAPHICS CHARACTER SET
+
+.paragraph
+Some of the graphics set characters correspond to the VT100 graphics set.
+None (except by accident) agree with the H19/Z19 set.
+
+.skip 2
+.center;Known Bugs/Problems/Limitations
+
+.par
+VT100 functions not supported are:
+.left 5;Double Width/Height Characters
+.left 5;Smooth Scrolling
+.left 5;Certain Graphics Characters
+.left 5;Bold, Underscore, and Blink
+.left 5;Character sets other than USASCII and Graphics
+.left 5;132 column mode
+.left 5;Auto Repeat
+.left 5;No VT100 options are supported
+
+.par
+It is easy to hit the SCROLL button accidently, stopping computer output.
+If you suspect this has happened, typing ^Q always causes output to resume
+
+.par
+The IC (insert character) key does not work in local (the 4 characters it
+generates overflow the keyboard buffer).
+
+
+.page
+.CENTER;ANSII MODE
+.center;ESCAPE SEQUENCES
+.no fill
+.tab stop 8
+
+.skip 2
+.center;Cursor Positioning and Indexing
+.skip 1
+$E	New line (carriage return line feed)
+$D	Foward index*
+$M	Reverse index*
+$[nA	Cursor up n lines
+$[nB	Cursor down n lines
+$[nC	Cursor right n lines
+$[nD	Cursor backwards n lines
+$[l;cH	Position cursor to line l, column c
+$[l;cf	Same as $[l;cH
+.skip 1
+* indexing is cursor movement with scolling at top/bottom of screen
+
+.skip 2
+.center;Erasure
+
+.skip 1
+$[psJ	Erase in screen, ps is:
+	  0 = to end of screen
+  	  1 = to beginning of screen
+	  2 = whole screen
+$[psK	Erase in line, ps is:
+	  0 = to end of line
+	  1 = to beginning of line
+	  2 = whole line
+
+.skip 2
+.center;Editing
+
+.skip 1
+$[nL	Insert n lines
+$[nM	Delete n lines
+$[nP	Delete n characters
+
+.skip 2
+.center;Terminal Reports
+
+.skip 1
+$Z	Identify terminal
+	Returns $[?1;0c to host computer
+$[0c	Request device attributes
+	Returns $[?1;0c to host computer
+$[psn	Device status report, ps is:
+	  5 = report terminal ok,  $[0n
+	  6 = report cursor position, $[l;cR
+	      l is line number, c is column number
+
+.skip 2
+.center;Miscellaneous
+
+.skip 1
+$_#8	Fill screen with E's
+$c	Reset to power up configuration
+
+.skip 2
+.center;Cursor Save/Restore
+
+.skip 1
+$7	Save cursor address, G0/G1 character set, and reverse video
+$8	Restore what $7 saved
+
+.skip 2
+.center;Change Terminal Modes
+
+.skip 1
+Keypad
+.skip 1
+$=	Set alternate keypad mode
+$>	Set numeric keypad mode
+
+.skip 1
+Character Display
+.skip 1
+$[psm	Set graphics rendition, ps is:
+	0 (or omitted) = turn off Reverse Video
+	7 = turn on Reverse Video
+
+.skip 1
+$(B	Set G0 character set to alphanumeric
+$(0	Set G0 character set to graphics
+$)B	Set G1 character set to alphanumeric
+$)0	Set G1 character set to graphics
+	Note, the current character set, G0 or G1, is
+	selected with the control characters _^N and _^O.
+
+.skip 1
+Tab Stops
+.skip 1
+$H	Set tab stop at current column
+$[psg	Clear tab stops, ps is:
+	0 = Clear tab stop at current column
+	3 = Clear all tab stops
+
+.skip 1
+Scrolling Region
+.skip 1
+$[pt;pbr	Set scrolling regions to lines pt thru pb
+	Default window is 1 to 25.
+	Scrolling of the scrolling window occurs when the cursor is
+	at the bottom of the window and moving down, or at the top
+	and moving up.
+
+.page
+.skip 1
+$[ps;ps...psh	Set mode
+$[ps;ps...psl	Reset mode
+
+.skip 1
+.tab stop 6 14 35
+	^&ps	Reset mode	Set mode\&
+
+	 2	enable keyboard	disable keyboard
+	 4	insert mode	replace mode
+	 7	insert/delete line	insert/delete line
+		operates below	operates above
+		cursor line	cursor line
+	12	local echo	no local echo
+	20	line feed	new line
+		(Function of a line feed character)
+
+.skip 1
+	?2	enter VT52 mode	N/A
+	?5	Normal screen	Reverse video whole screen
+	?6	absolute origin	relative origin (to scrolling window)
+	?7	no wraparound	wraparound after column 80
+
+.skip 1
+	>2	no key click	key click
+	>3	no page hold	hold page (on form feed)
+	>4	scroll allowed	no scroll
+	>6	unshifted keypad	shifted keypad
+	>7	numeric keypad	alternate keypad
+	>9	line feed	new line
+		(Function of a line feed character)
+.tab stop 5 14 35
+	>10	No handshaking	Terminal generates XOFF/XON
+	>11	Suppress bell	Enable bell
+	>12	N/A	ASCII Monitor mode
+	>13	N/A	HEX Monitor mode
+.tab stop 8
+
+.test page 30
+.skip 1
+$[ps;pns	Set terminal parameters
+.skip 1
+.tab stop 8 16
+   ps = 1   Set baud rate
+	pn	Baud rate
+	 1	  110
+	 2	  150
+	 3	  300
+	 4	  600
+	 5	 1200
+	 6	 1800
+	 7	 2000
+	 8	 2400
+	 9	 3600
+	10	 4800
+	11	 7200
+	12	 9600
+	13	19200
+
+.skip 1
+   ps = 2  Set parity
+	pn	Parity
+	1	Even
+	2	Odd
+	3	Mark (parity bit always 1)
+	4	Space (parity bit always 0)
+	5	None (no parity bit included)
+
+.skip 1
+   ps = 3  Set number of data bits
+	pn	Number of bits
+	1	7
+	2	8
+
+.skip 4
+.test page 20
+.center;VT52 MODE ESCAPE SEQUENCES
+
+.skip 2
+$A	Cursor up
+$B	Cursor down
+$C	Cursor right
+$D	Cursor left
+$E	Erase page
+$F	Select graphics character set
+$G	Select alphanumerics character set
+$H	Cursor home
+$I	Reverse index
+$J	Erase to end of screen
+$K	Erase to end of line
+$p	Set reverse video
+$q	Set normal video
+$Ylc	Absolute cursor position (l=line+31, c=column+31)
+$Z	Send $/Z to host
+$=	Set alternate keypad mode
+$>	Exit alternate keypad mode
+$>	Enter ANSII mode

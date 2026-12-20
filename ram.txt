@@ -1,0 +1,9 @@
+Jumper	H19 board
+
+1	Z-80 pin 22
+
+2	U429 (bottom right 14 pin IC) pin 3
+
+3	Z-80 pin 3
+
+Ribbon Cable	Lower ROM socket

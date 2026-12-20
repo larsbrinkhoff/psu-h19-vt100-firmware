@@ -1,0 +1,58 @@
+Programming ROMS
+
+$ SET DEFAULT DSKB:[DMW.H19]
+
+On DEC-10,
+	Change SN.M69 to have proper PSU serial number
+
+.R MAC69	(on DEC-10)
+*VAX:=SN
+
+On VAX,
+
+$ RUN SYS:TENLNK	(on VAX)
+<cr>
+
+$ RUN SYS:PROM
+2732	(and insert prom after it responds)
+C	(Make sure blank)
+G vt100
+P	(remove prom after it beeps and install second one)
+L 1000	(second ROM)
+F FF	(Make sure blank)
+C
+G vt100
+G SN	(include terminal PSU number)
+P	(remove second prom before exiting)
+EXIT
+
+Remember to label the proms with the # (1 or 2) and the ID code (PSU #)
+so that they are easy to identify upon installation.
+
+Change jumpers in H19 or Z19
+H19 jumpers are wires which must be unsoldered.
+Z19 jumpers are PC traces which must be cut.
+
+JP21 (H19)
+JP5 (Z19)
+	Remove 1 to 2
+	Remove 4 to 5
+	Connect 3 to 4
+	Connect 5 to 6
+
+JP23 (H19)
+JP2 (Z19)
+	Connect 6 to 7
+	Connect 4 to 5
+
+JP21 (JP5) #2 connect to JP23 (JP2) #2
+
+
+
+Put ROM 1 in Bottom (U422 on H19, U437 on Z19)
+Put ROM 2 in Top (U423 on H19, U436 on Z19)
+
+Setup DIP switches
+	8 bits, no parity
+	Bell on
+	ANSII
