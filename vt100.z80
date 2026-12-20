@@ -2205,7 +2205,7 @@ SETINP:	CALL RETDIS			; Give terminal some time during wait
 	JP C, SETINP
 
 	LD A,(MODEK)			; Keyboard flags
-	BIT BITNUM(MK.TICK), A		; Tick?
+	BIT BITNUM(MK.TIC), A		; Tick?
 	JP Z, STINP1			; If not to make noise
 	OUT (MP.TICK), A 		; Tic the ticker
 STINP1:	LD A, B				; Return key number in A
@@ -4704,7 +4704,7 @@ AKI4.0:	IN A, (KP.1)		; Get key value
 ;	SEE IF TO TICK UPON KEYBOARD INPUT
 ;
 	LD A,(MODEK)		; Keyboard flags
-	BIT BITNUM(MK.TICK), A	; Tick?
+	BIT BITNUM(MK.TIC), A	; Tick?
 	JP Z, AKI4.1		; If not to make noise
 	OUT (MP.TICK), A 	; Tic the ticker
 AKI4.1:
